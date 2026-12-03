@@ -164,3 +164,59 @@ The restoration trace found eight simultaneous 335 MiB copies on HCC_001, totali
 2.62 GiB at the z-slab gather. HCC_063 made zero full-volume copies at that gather. The
 largest observed sum of NumPy allocations created during restoration was 2.82 GiB on
 HCC_001 and 0.29 GiB on HCC_063. The plane-range gather above removes those copies.
+
+## M5 Max Metal inference profile
+
+SwinUNETR 0.4.1 (`f963a57`), Python 3.13.17, MLX and MLX Metal 0.32.5, medmlx-core 0.3.2,
+and NumPy 2.5.4 ran on an M5 Max with 128 GiB and macOS 27.2.1. The released
+checkpoint above processed HCC_063 at float32 with resident stitching and
+18 batches of four 96³ windows.
+
+| Stage | Median (s) | Range (s) |
+| --- | ---: | ---: |
+| Full process | 15.10 | 14.90–15.11 |
+| Inference and stitching | 12.84 | 12.76–12.88 |
+| Postprocessing and writing | 1.27 | 1.26–1.31 |
+
+Perfkit measured three fresh processes after one uncounted warmup. MLX peak
+allocation was 6.46 GiB and median peak process footprint was 16.77 GiB.
+A separate Metal System Trace in Xcode 27.2 counted 14.22 s of GPU work over
+the 16.47 s span between the first and last GPU intervals. The process ran
+GPU work for 86.3% of that span and queued behind other processes for 0.5%.
+The host reported Fair thermal state during the trace.
+
+The two leading float32 implicit-GEMM 3D convolution kernels
+(`bm64_bn64_bk16` and `bm32_bn32_bk16`) accounted for 39.2% of attributed
+Shader Timeline duration on a warmed synthetic batch of four windows. The two
+leading copy kernels took 12.4%. These are interval sums joined to
+shader names by program-counter range. A separate Instruments named table
+also ranked the two convolution variants first. SwinUNETR splits the deep
+same-padded 3D convolutions into 12-plane output slabs with a one-plane
+halo on either side. Those `mx.conv3d` calls include aligned FP32 channels
+that dispatch to implicit GEMM at batch size four.
+[MLX 0.32.5 3D convolution dispatch](https://github.com/ml-explore/mlx/blob/cfc675e9e59cb6ee29a647cf8fe87ef844eff879/mlx/backend/metal/conv.cpp#L1029-L1084)
+
+For the full case, benchmark `swin_unetr_mlx.run` with Perfkit
+`benchmark run --warmup 1 --runs 3` and `/usr/bin/time -lp`. Record the same
+call with `perfkit metal diagnose --seconds 22`. For the kernel profile,
+load the same network and evaluate an FP32 linspace from zero to one shaped
+`(4, 1, 96, 96, 96)`. Warm one forward and evaluate 12 more. Capture the
+workload with `perfkit metal record --all-processes --shader-timeline`
+using the Performance Limiters counter set, then run
+`perfkit metal kernel-times` with the workload PID.
+
+## Shared spacing grid
+
+The shared spacing-grid planner preserves the output grid on the recorded
+axial, flipped, and oblique MONAI cases. Comparing the two bilinear samplers
+on their cropped logits gave the same labels and affines on all three cases.
+The restored float32 scores differed at 31, 2, and 5 channel-voxel entries,
+respectively. A generated near tie produces a different winning label, so
+SwinUNETR uses the shared grid with the bundle's interpolation arithmetic.
+[Geometry invariants](invariants.md)
+
+The full HCC_063 export matched the pre-change NIfTI byte for byte. A
+256 × 232 × 25 crop of HCC_063 with an 18° oblique affine produced
+147 × 133 × 31 logits on the model grid. Restoration from the strided
+logits gave exactly the same mask voxels and written affine as the
+pre-change code.

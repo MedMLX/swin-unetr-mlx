@@ -57,7 +57,12 @@ swin-unetr = "swin_unetr_mlx.medmlx:MODEL"
 
 [project.optional-dependencies]
 dev = [
-  "pyright==1.1.414","pytest>=8.4,<10", "ruff>=0.13,<1", "torch>=2.13,<2.14"]
+  "hypothesis>=6.140,<7",
+  "pyright==1.1.414",
+  "pytest>=8.4,<10",
+  "ruff>=0.13,<1",
+  "torch>=2.13,<2.14",
+]
 
 [tool.uv]
 constraint-dependencies = ["setuptools>=84.1.0", "filelock>=4.2.1", ]

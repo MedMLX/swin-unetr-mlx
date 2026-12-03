@@ -3,10 +3,10 @@
 The bundle's ``configs/inference.json`` (revision e3e994c, pinned in
 ``specification.json``) reads CT with ``ITKReader``, reorients to RAS, resamples to
 1.5 x 1.5 x 2.0 mm, scales -175..250 HU to [0, 1], and after the network applies
-softmax, inverts the resampling and reorientation, and takes the argmax. Orientation,
-intensity scaling and argmax come from ``medmlx_core.transforms``; this module keeps
-the ITK read, the resampling and the softmax. ITK's NIfTI reader is used through
-SimpleITK. Spatial resampling follows MONAI's ``AffineTransform`` path,
+softmax, inverts the resampling and reorientation, and takes the argmax. The spacing
+grid, orientation, intensity scaling and argmax come from ``medmlx_core.transforms``.
+SimpleITK supplies ITK's NIfTI reader. Spatial resampling follows MONAI's
+``AffineTransform`` path,
 ``torch.nn.functional.affine_grid`` and trilinear ``grid_sample`` with border
 padding and ``align_corners=False``, computed in float64 as ``Spacing`` does and
 returned as float32.
@@ -24,13 +24,11 @@ from typing import TYPE_CHECKING, cast
 import numpy as np
 from medmlx_core import transforms as core_transforms
 from medmlx_core.geometry import (
+    AFFINE_TOL,
     _bmm,
-    _linspace_from_neg_one,
-    _mm,
-    affine_to_spacing,
-    compute_shape_offset,
+    linspace_from_neg_one,
     to_affine_nd,
-    zoom_affine,
+    torch_mm,
 )
 
 from swin_unetr_mlx._arrays import Float32Array, Float64Array, Int64Array
@@ -38,8 +36,6 @@ from swin_unetr_mlx._arrays import Float32Array, Float64Array, Int64Array
 if TYPE_CHECKING:
     from swin_unetr_mlx._sitk import Image
 
-# monai.data.utils.AFFINE_TOL
-AFFINE_TOL = 1e-3
 # Bound the float64 corner arrays of one resampling chunk.
 _CHUNK_VOXELS = 1 << 20
 # Resampling chunks run concurrently; each holds about ten chunk-sized arrays.
@@ -93,21 +89,9 @@ def spacing(
     affine: Float64Array,
     pixdim: Sequence[float],
 ) -> tuple[Float32Array, Float64Array, Resampling]:
-    """``Spacing(pixdim, mode="bilinear")`` with MONAI defaults (border, float64)."""
-    rank = data.ndim - 1
-    affine_ = to_affine_nd(rank, affine)
-    out_d = np.array(tuple(pixdim), dtype=np.float64)[:rank].copy()
-    if out_d.size < rank:
-        out_d = np.append(out_d, [out_d[-1]] * (rank - out_d.size))
-    original = affine_to_spacing(affine_, rank)
-    for index, current in enumerate(original):
-        target = out_d[index]
-        keep = (target - AFFINE_TOL) <= current <= (target + AFFINE_TOL)
-        out_d[index] = current if keep else target
-    new_affine = zoom_affine(affine_, out_d)
-    output_shape, offset = compute_shape_offset(data.shape[1:], affine_, new_affine)
-    new_affine[:rank, -1] = offset[:rank]
-    return spatial_resample(data, affine, new_affine, list(output_shape))
+    """Resample the channel-first CT onto the bundle's MONAI spacing grid."""
+    target, shape = core_transforms.spacing_grid(affine, data.shape[1:], pixdim)
+    return spatial_resample(data, affine, target, shape)
 
 
 def invert_spacing(
@@ -142,6 +126,9 @@ def spatial_resample(
     ``(1, *spatial_size)`` label map. Each output chunk is rounded to float32 and reduced
     before the next, so the labels equal resampling then ``argmax`` without storing all
     resampled channels.
+
+    Preserve the bundle's interpolation arithmetic. The shared sampler's fused
+    accumulation can change the float32 winner at a rounding boundary.
     """
     rank = min(data.ndim - 1, len(src_affine) - 1, 3, len(spatial_size))
     source = to_affine_nd(rank, src_affine)
@@ -159,7 +146,7 @@ def spatial_resample(
         return values, np.array(src_affine, dtype=np.float64), record
     values = _grid_sample(data, xform, in_size, size, channel_argmax=channel_argmax)
     affine = np.array(src_affine, dtype=np.float64)
-    new_affine = _mm(affine, to_affine_nd(len(affine) - 1, xform))
+    new_affine = torch_mm(affine, to_affine_nd(len(affine) - 1, xform))
     return values, new_affine, record
 
 
@@ -232,9 +219,9 @@ def _grid_sample(
     theta = _theta(xform, in_size, out_size)
     depth, height, width = (int(size) for size in out_size)
     # Base grid: x follows the last data axis, z the first.
-    x = np.broadcast_to(_linspace_from_neg_one(width), (width,))
-    y = np.broadcast_to(_linspace_from_neg_one(height), (height,))
-    z = np.broadcast_to(_linspace_from_neg_one(depth), (depth,))
+    x = np.broadcast_to(linspace_from_neg_one(width), (width,))
+    y = np.broadcast_to(linspace_from_neg_one(height), (height,))
+    z = np.broadcast_to(linspace_from_neg_one(depth), (depth,))
     # Per output row: the (z, x) part of the dot product and the y part.
     zx = [_fma_array(z[:, None], theta[row, 2], x[None, :] * theta[row, 0]) for row in range(3)]
     ys = [y * theta[row, 1] + theta[row, 3] for row in range(3)]
