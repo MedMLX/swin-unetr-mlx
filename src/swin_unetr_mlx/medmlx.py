@@ -11,7 +11,7 @@ from __future__ import annotations
 import time
 from contextlib import nullcontext
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from swin_unetr_mlx._arrays import Float32Array, Float64Array
 from swin_unetr_mlx._records import RunResult, Runtime
@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from swin_unetr_mlx.network import SwinUNETR
 
 import numpy as np
+from medmlx_core import request_tf32
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.files import input_file, output_targets, publish
 from medmlx_core.outputs import artifact
@@ -36,6 +37,7 @@ from swin_unetr_mlx.weights import load_network
 CONFIG = bundle_config()
 # Source affine for ``Orientation.inverse``, resampling record, resampled affine.
 type Inverse = tuple[Float64Array, transforms.Resampling, Float64Array]
+_PRECISIONS = ("source-fp32", "tf32", "fast-fp16")
 BUNDLE = CONFIG.name
 LABELS = dict(enumerate(CONFIG.labels))
 
@@ -64,6 +66,7 @@ def run(
     sw_batch_size: int = CONFIG.sw_batch_size,
     streaming: bool = False,
     scratch_dir: str | Path | None = None,
+    precision: Literal["source-fp32", "tf32", "fast-fp16"] = "source-fp32",
 ) -> RunResult:
     """Segment abdominal organs in one CT volume and write the label map.
 
@@ -87,6 +90,10 @@ def run(
         streaming: Blend into temporary mapped logits instead of a resident volume.
         scratch_dir: Existing parent directory for streaming maps; system temporary
             storage is used when omitted. Maps are removed after restoration.
+        precision: Numerical precision mode: ``"source-fp32"`` (default, full FP32 +
+            exact split-FP16 NAX), ``"tf32"`` (M5 TF32 matmuls + NAX), or
+            ``"fast-fp16"`` (FP16 NAX convolutions and transformer matmuls with FP32
+            normalization, softmax, and output logits).
 
     Returns:
         ``{"outputs": {"mask": path}, "artifacts": {"mask": ...}, "details": {...}}``. The
@@ -97,8 +104,9 @@ def run(
 
     Raises:
         InvalidInputError: ``overwrite`` is not a bool, the output exists without
-            ``overwrite``, the image is rejected by ``read_volume``, or it reads with
-            different shapes or affines through ITK and nibabel.
+            ``overwrite``, ``precision`` is invalid (or ``tf32`` cannot be activated),
+            the image is rejected by ``read_volume``, or it reads with different shapes
+            or affines through ITK and nibabel.
         AssetNotReadyError: ``weights_path`` is not a folder, or its
             ``swinunetr.safetensors`` is missing or does not match the pinned graph.
         ModelExecutionError: Inference failed or the mask is off the source grid or has
@@ -109,6 +117,8 @@ def run(
         raise InvalidInputError("sw_batch_size must be a positive integer")
     if type(streaming) is not bool:
         raise InvalidInputError("streaming must be boolean")
+    if precision not in _PRECISIONS:
+        raise InvalidInputError(f"precision must be one of {', '.join(_PRECISIONS)}")
     scratch = Path(scratch_dir).expanduser() if scratch_dir is not None else None
     if streaming and scratch is not None and not scratch.is_dir():
         raise InvalidInputError("scratch_dir must name an existing directory")
@@ -117,6 +127,8 @@ def run(
         output_dir, {"mask": OUTPUT_NAME}, overwrite=overwrite, inputs=[image_file]
     )["mask"]
     weights = weights_file("swin-unetr", weights_path, "swinunetr.safetensors")
+    if precision == "tf32":
+        request_tf32(True)
     started = time.perf_counter()
     volume = read_volume(image_file)
     data = volume.data
@@ -130,7 +142,11 @@ def run(
             f"image_path reads as {reader_shape} through ITK but {shape} through nibabel"
         )
     _validate_geometry(reader_affine, volume.affine, "image_path")
-    network = load_network(weights)
+    network = (
+        load_network(weights)
+        if precision == "source-fp32"
+        else load_network(weights, precision=precision)
+    )
     loaded = time.perf_counter()
     image, inverse = preprocess(data, reader_affine)
     prepared = time.perf_counter()
@@ -182,6 +198,7 @@ def run(
                 "overlap": CONFIG.overlap,
             },
             "streaming": streaming,
+            "precision": precision,
             "mlx_device": runtime["device"],
             "peak_mlx_bytes": runtime["peak_bytes"],
             "seconds": {

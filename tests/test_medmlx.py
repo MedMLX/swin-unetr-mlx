@@ -212,3 +212,29 @@ def test_runner_rejects_invalid_source_values_before_any_reader_cast(
     monkeypatch.setattr(medmlx, "load_network", _reject_weights)
     with pytest.raises(InvalidInputError, match=r"non-finite|float32 range"):
         run(image_path=str(source), weights_path=str(tmp_path), output_dir=str(tmp_path / "out"))
+
+
+def test_run_rejects_invalid_precision_and_cli_exposes_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject unknown precision before download and expose --precision via medmlx CLI."""
+    import argparse
+    from typing import Literal
+
+    from medmlx_core.cli import add_options
+
+    def no_download(model_id: str) -> Path:
+        raise AssertionError(f"downloaded {model_id}")
+
+    monkeypatch.setattr(core_weights, "weights_dir", no_download)
+    image = _image(tmp_path, "axis")
+    with pytest.raises(InvalidInputError, match="precision"):
+        run(
+            image_path=str(image),
+            output_dir=str(tmp_path / "out"),
+            precision=cast(Literal["source-fp32"], "bad"),
+        )
+    parser = argparse.ArgumentParser()
+    add_options(parser, run)
+    action = next(item for item in parser._actions if item.dest == "precision")
+    assert tuple(action.choices or ()) == ("source-fp32", "tf32", "fast-fp16")

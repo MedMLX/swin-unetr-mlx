@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -10,7 +12,10 @@ if TYPE_CHECKING:
 
 
 import numpy as np
+import pytest
 from fixture_contracts import NetworkMetadata
+from medmlx_core.errors import InvalidInputError
+from medmlx_core.nax_conv import nax_available
 from real_inputs import network_input
 from reference_data import ReferenceRecording, recording, seeded_native_weights
 
@@ -65,3 +70,55 @@ def test_seeded_network_matches_upstream(tmp_path: Path, mx: MlxRuntime) -> None
     network = load_network(path)
     values = network_input()
     _assert_network_reference(forward_patch(network, values), reference)
+
+
+def test_fast_fp16_matches_source_fp32(tmp_path: Path, mx: MlxRuntime) -> None:
+    """Verify fast-fp16 returns finite float32 logits close to source-fp32."""
+    reference = recording("network")
+    meta = cast(NetworkMetadata, reference.metadata)
+    weights = seeded_native_weights(meta["weights_seed"])
+    path = tmp_path / "network.safetensors"
+    mx.save_safetensors(
+        str(path), {key: mx.array(value) for key, value in weights.items()}
+    )
+    values = network_input()
+    fp32 = forward_patch(load_network(path, precision="source-fp32"), values)
+    fp16 = forward_patch(load_network(path, precision="fast-fp16"), values)
+    assert fp16.dtype == np.float32 and np.isfinite(fp16).all()
+    assert np.max(np.abs(fp16 - fp32)) < 5e-3
+    assert np.mean(fp16.argmax(axis=1) == fp32.argmax(axis=1)) > 0.998
+
+
+def test_tf32_requires_early_opt_in_and_runs_in_fresh_process(
+    tmp_path: Path, mx: MlxRuntime
+) -> None:
+    """Reject late tf32 after full-FP32 initialization; succeed in a fresh M5 process."""
+    reference = recording("network")
+    meta = cast(NetworkMetadata, reference.metadata)
+    weights = seeded_native_weights(meta["weights_seed"])
+    path = tmp_path / "network.safetensors"
+    mx.save_safetensors(
+        str(path), {key: mx.array(value) for key, value in weights.items()}
+    )
+    with pytest.raises(InvalidInputError, match="precision='tf32'"):
+        load_network(path, precision="tf32")
+
+    if not nax_available(mx):
+        return
+    values = network_input()
+    fp32 = forward_patch(load_network(path, precision="source-fp32"), values)
+    out_path = tmp_path / "tf32.npy"
+    in_path = tmp_path / "in.npy"
+    np.save(in_path, values)
+    code = (
+        "import numpy as np\n"
+        "from pathlib import Path\n"
+        "from swin_unetr_mlx import forward_patch, load_network\n"
+        f"net = load_network(Path({str(path)!r}), precision='tf32')\n"
+        f"out = forward_patch(net, np.load({str(in_path)!r}))\n"
+        f"np.save({str(out_path)!r}, out)\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
+    tf32 = cast(Float32Array, np.load(out_path))
+    assert tf32.dtype == np.float32 and np.isfinite(tf32).all()
+    assert np.max(np.abs(tf32 - fp32)) < 1e-3

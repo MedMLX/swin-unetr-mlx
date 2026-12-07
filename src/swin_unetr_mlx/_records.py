@@ -90,6 +90,7 @@ class Details(TypedDict):
 
     weights_revision: NotRequired[str | None]
     streaming: bool
+    precision: str
     bundle: str
     labels: dict[str, str]
     labels_present: list[int]
