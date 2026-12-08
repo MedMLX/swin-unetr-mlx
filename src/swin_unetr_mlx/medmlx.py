@@ -2,8 +2,8 @@
 
 The pinned upstream ``configs/inference.json`` defines preprocessing, sliding
 windows, inversion and output layout. MLX supplies the network arithmetic;
-``medmlx_core`` reads, admits and writes the NIfTI volumes; NumPy and SimpleITK
-supply the volume transforms.
+``medmlx_core`` reads, admits and writes the NIfTI volumes.
+SimpleITK reads the source grid and shared Metal kernels resample it.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ import numpy as np
 from medmlx_core import request_tf32
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.files import input_file, output_targets, publish
+from medmlx_core.metal_resample import bundle_resample
 from medmlx_core.outputs import artifact
 from medmlx_core.transforms import axis_codes, orient, scale_intensity_range
 from medmlx_core.volumes import read_volume, write_volume
@@ -161,11 +162,8 @@ def run(
             network, image, sw_batch_size=sw_batch_size, workspace=workspace,
         )
         predicted = time.perf_counter()
-        # Reuse resident or mapped logits for probabilities through restoration.
-        probabilities = transforms.softmax(logits[0], out=logits[0])
+        mask = postprocess(logits[0], inverse)
         del logits
-        mask = _restore(probabilities, inverse)
-        del probabilities
     _validate_mask(mask, shape)
     publish({
         mask_path: lambda partial: write_volume(
@@ -243,21 +241,10 @@ def postprocess(
     softmax probabilities are resampled back to the source grid (bilinear) before the
     argmax. Returns the label map on the source grid.
     """
-    return _restore(transforms.softmax(logits), inverse)
-
-
-def _restore(
-    probabilities: Float32Array,
-    inverse: Inverse,
-) -> Float32Array:
-    """Resample, argmax, then reorient: ``postprocess`` after its softmax.
-
-    Argmax runs per resampling chunk, and reorientation, a spatial flip/transpose
-    that leaves the channel axis alone, then moves one label channel instead of 14.
-    """
     source_affine, resampling, affine = inverse
-    labels, restored = transforms.invert_spacing(
-        probabilities, affine, resampling, channel_argmax=True
+    labels, restored = bundle_resample(
+        logits, affine, resampling.src_affine, resampling.orig_size, arithmetic="paired",
+        argmax=True, softmax=lambda values, _: transforms.softmax(values),
     )
     # ``Orientation.inverse`` reorients to the axis codes of the recorded source affine.
     labels, _ = orient(labels, restored, axis_codes(source_affine))

@@ -1,11 +1,12 @@
-"""NumPy ports of the MONAI 1.4 reader and resampling in the pinned SwinUNETR BTCV bundle.
+"""Ports of the MONAI 1.4 reader and resampling in the pinned SwinUNETR BTCV bundle.
 
 The bundle's ``configs/inference.json`` (revision e3e994c, pinned in
 ``specification.json``) reads CT with ``ITKReader``, reorients to RAS, resamples to
 1.5 x 1.5 x 2.0 mm, scales -175..250 HU to [0, 1], and after the network applies
 softmax, inverts the resampling and reorientation, and takes the argmax. The spacing
 grid, orientation, intensity scaling and argmax come from ``medmlx_core.transforms``.
-SimpleITK supplies ITK's NIfTI reader. Spatial resampling follows MONAI's
+Shared Metal kernels sample the recorded bundle grid. SimpleITK supplies ITK's NIfTI reader.
+Spatial resampling follows MONAI's
 ``AffineTransform`` path,
 ``torch.nn.functional.affine_grid`` and trilinear ``grid_sample`` with border
 padding and ``align_corners=False``, computed in float64 as ``Spacing`` does and
@@ -14,33 +15,20 @@ returned as float32.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import numpy as np
 from medmlx_core import transforms as core_transforms
-from medmlx_core.geometry import (
-    AFFINE_TOL,
-    _bmm,
-    linspace_from_neg_one,
-    to_affine_nd,
-    torch_mm,
-)
+from medmlx_core.geometry import to_affine_nd
+from medmlx_core.metal_resample import bundle_resample
 
-from swin_unetr_mlx._arrays import Float32Array, Float64Array, Int64Array
+from swin_unetr_mlx._arrays import Float32Array, Float64Array
 
 if TYPE_CHECKING:
     from swin_unetr_mlx._sitk import Image
-
-# Bound the float64 corner arrays of one resampling chunk.
-_CHUNK_VOXELS = 1 << 20
-# Resampling chunks run concurrently; each holds about ten chunk-sized arrays.
-_RESAMPLE_THREADS = min(8, os.cpu_count() or 1)
-
 
 @dataclass(frozen=True, slots=True)
 class Resampling:
@@ -127,27 +115,13 @@ def spatial_resample(
     before the next, so the labels equal resampling then ``argmax`` without storing all
     resampled channels.
 
-    Preserve the bundle's interpolation arithmetic. The shared sampler's fused
-    accumulation can change the float32 winner at a rounding boundary.
+    Paired affine-grid terms and unfused binary64 corner sums preserve the bundle's
+    float32 winner at a rounding boundary.
     """
-    rank = min(data.ndim - 1, len(src_affine) - 1, 3, len(spatial_size))
-    source = to_affine_nd(rank, src_affine)
-    target = to_affine_nd(rank, dst_affine)
-    in_size = tuple(int(size) for size in data.shape[1 : rank + 1])
-    size = tuple(int(value) for value in spatial_size[:rank])
-    record = Resampling(source, in_size)
-    xform = np.linalg.solve(source, target)
-    same_size = np.allclose(size, in_size)
-    unchanged = (np.allclose(source, target, atol=AFFINE_TOL) and same_size) or (
-        np.allclose(xform, np.eye(len(xform)), atol=AFFINE_TOL) and same_size
+    values, affine = bundle_resample(
+        data, src_affine, dst_affine, spatial_size, arithmetic="paired", argmax=channel_argmax
     )
-    if unchanged:
-        values = core_transforms.channel_argmax(data) if channel_argmax else data.astype(np.float32)
-        return values, np.array(src_affine, dtype=np.float64), record
-    values = _grid_sample(data, xform, in_size, size, channel_argmax=channel_argmax)
-    affine = np.array(src_affine, dtype=np.float64)
-    new_affine = torch_mm(affine, to_affine_nd(len(affine) - 1, xform))
-    return values, new_affine, record
+    return values, affine, Resampling(to_affine_nd(3, src_affine), data.shape[1:])
 
 
 def softmax(data: Float32Array, *, out: Float32Array | None = None) -> Float32Array:
@@ -164,239 +138,3 @@ def softmax(data: Float32Array, *, out: Float32Array | None = None) -> Float32Ar
     for channel in shifted[1:]:
         total += channel
     return np.divide(shifted, total, out=shifted)
-
-
-def _normalize_transform(shape: Sequence[int]) -> Float64Array:
-    """``monai.networks.utils.normalize_transform`` (``align_corners=False``)."""
-    size = np.asarray(shape, dtype=np.float64)
-    norm = size.copy()
-    norm[norm <= 0.0] = 2.0
-    norm = 2.0 / norm
-    result = np.diag(np.concatenate((norm, np.ones(1, dtype=np.float64))))
-    result[:-1, -1] = 1.0 / size - 1.0
-    return result
-
-
-def _theta(
-    xform: Float64Array,
-    in_size: Sequence[int],
-    out_size: Sequence[int],
-) -> Float64Array:
-    """``AffineTransform`` normalization and reverse indexing of a voxel transform."""
-    theta = _bmm(
-        _bmm(_normalize_transform(in_size), xform),
-        np.linalg.inv(_normalize_transform(out_size)),
-    )
-    rank = len(in_size)
-    reverse = list(range(rank - 1, -1, -1))
-    theta[:rank] = theta[reverse]
-    theta[:, :rank] = theta[:, reverse]
-    return theta[:rank]
-
-
-def _grid_sample(
-    data: Float32Array,
-    xform: Float64Array,
-    in_size: Sequence[int],
-    out_size: Sequence[int],
-    *,
-    channel_argmax: bool = False,
-) -> Float32Array:
-    """``affine_grid`` then trilinear ``grid_sample`` (border, ``align_corners=False``).
-
-    With ``channel_argmax`` each float32-rounded output chunk is reduced by ``argmax``
-    into a ``(1, ...)`` label map, so all channels are never stored at once.
-
-    MONAI samples a float64 copy of the image and rounds the result to float32; here
-    each output chunk is computed in float64 from the gathered float32 voxels, which
-    gives the same values without a float64 copy of the whole image.
-    The grid's four-term dot products use paired multiply-adds,
-    ``fma(z, t2, x * t0) + fma(1, t3, y * t1)``. CPU provider rounding is bounded
-    by the recorded preprocessing comparisons.
-    """
-    if len(in_size) != 3:
-        raise ValueError("SwinUNETR bundle resampling is three-dimensional")
-    theta = _theta(xform, in_size, out_size)
-    depth, height, width = (int(size) for size in out_size)
-    # Base grid: x follows the last data axis, z the first.
-    x = np.broadcast_to(linspace_from_neg_one(width), (width,))
-    y = np.broadcast_to(linspace_from_neg_one(height), (height,))
-    z = np.broadcast_to(linspace_from_neg_one(depth), (depth,))
-    # Per output row: the (z, x) part of the dot product and the y part.
-    zx = [_fma_array(z[:, None], theta[row, 2], x[None, :] * theta[row, 0]) for row in range(3)]
-    ys = [y * theta[row, 1] + theta[row, 3] for row in range(3)]
-    separable = all(
-        theta[row, column] == 0 for row in range(3) for column in range(3) if row != column
-    )
-    channels = 1 if channel_argmax else data.shape[0]
-    result = np.empty((channels, depth, height, width), dtype=np.float32)
-    step = max(1, _CHUNK_VOXELS // max(1, height * width * data.shape[0]))
-
-    def fill(start: int) -> None:
-        """Interpolate a contiguous output-depth chunk into the shared result."""
-        stop = min(depth, start + step)
-        if separable:
-            gx = zx[0][0] + ys[0][0]
-            gy = zx[1][0, 0] + ys[1]
-            gz = zx[2][start:stop, 0] + ys[2][0]
-            values = _sample_separable(data, gx, gy, gz)
-        else:
-            coordinates = [
-                zx[row][start:stop, None, :] + ys[row][None, :, None] for row in range(3)
-            ]
-            values = _sample(data, *coordinates)
-        # Round to float32 first, as storing the full resampled volume would.
-        rounded = values.astype(np.float32)
-        result[:, start:stop] = (
-            core_transforms.channel_argmax(rounded) if channel_argmax else rounded
-        )
-
-    # Chunks write disjoint output planes and NumPy releases the GIL in their
-    # gathers and arithmetic, so threads change only the elapsed time.
-    with ThreadPoolExecutor(max_workers=_RESAMPLE_THREADS) as pool:
-        for chunk in [pool.submit(fill, start) for start in range(0, depth, step)]:
-            chunk.result()
-    return result
-
-
-def _fma_array(left: Float64Array, right: float, addend: Float64Array) -> Float64Array:
-    """Approximate fused ``left * right + addend`` using error-free transforms.
-
-    The decomposition assumes arithmetic without overflow or harmful
-    underflow; it is not a general replacement for hardware FMA.
-    """
-    left, addend = np.broadcast_arrays(np.asarray(left, np.float64), np.asarray(addend, np.float64))
-    right_value = np.float64(right)
-    product = left * right_value
-    if right_value == 0 or not np.any(left):
-        return product + addend
-    error = _product_error(left, right_value, product)
-    total = product + addend
-    virtual = total - product
-    sum_error = (product - (total - virtual)) + (addend - virtual)
-    return total + (sum_error + error)
-
-
-def _product_error(left: Float64Array, right: np.float64, product: Float64Array) -> Float64Array:
-    """Dekker remainder ``left * right - product`` under its finite-range assumptions."""
-
-    def split[T: (Float64Array, np.float64)](value: T) -> tuple[T, T]:
-        """Split a floating value into high and low components for product error."""
-        scaled = 134217729.0 * value
-        high = scaled - (scaled - value)
-        return cast(T, high), cast(T, value - high)
-
-    left_high, left_low = split(left)
-    right_high, right_low = split(right)
-    return (
-        ((left_high * right_high - product) + left_high * right_low) + left_low * right_high
-    ) + left_low * right_low
-
-
-def _source_index(coordinate: Float64Array, size: int) -> Float64Array:
-    """``grid_sampler_compute_source_index`` for border padding, ``align_corners=False``."""
-    unnormalized = ((coordinate + 1) * size - 1) / 2
-    return np.minimum(np.float64(size - 1), np.maximum(unnormalized, 0.0))
-
-
-def _corners(
-    index: Float64Array,
-) -> tuple[tuple[Int64Array, Int64Array], tuple[Float64Array, Float64Array]]:
-    """Lower/upper voxel indices and their ATen weights ``(upper - i, i - lower)``."""
-    low = np.floor(index)
-    high = low + 1
-    return (low.astype(np.int64), high.astype(np.int64)), (high - index, index - low)
-
-
-# ATen's corner order (tnw, tne, tsw, tse, bnw, bne, bsw, bse) as (z, y, x) picks.
-_CORNERS = (
-    (0, 0, 0),
-    (0, 0, 1),
-    (0, 1, 0),
-    (0, 1, 1),
-    (1, 0, 0),
-    (1, 0, 1),
-    (1, 1, 0),
-    (1, 1, 1),
-)
-
-
-def _depth_planes(data: Float32Array, index: Int64Array) -> Float32Array:
-    """``data.take(index, axis=1)`` without copying a non-contiguous ``data`` in full.
-
-    ``ndarray.take`` first makes its source C-contiguous. Logits cropped from a padded
-    sliding window (a volume shorter than the window on one axis) are a strided view,
-    so every chunk would copy the whole volume. Gathering from the chunk's own range
-    of planes copies only those planes.
-    """
-    if data.flags.c_contiguous:
-        return data.take(index, axis=1)
-    first = int(index.min())
-    return data[:, first : int(index.max()) + 1].take(index - first, axis=1)
-
-
-def _sample_separable(
-    data: Float32Array,
-    gx: Float64Array,
-    gy: Float64Array,
-    gz: Float64Array,
-) -> Float64Array:
-    """Trilinear corners for an axis-aligned grid, in ATen's weight and sum order."""
-    depth, height, width = data.shape[1:]
-    x_index, x_weight = _corners(_source_index(gx, width))
-    y_index, y_weight = _corners(_source_index(gy, height))
-    z_index, z_weight = _corners(_source_index(gz, depth))
-    along_d, along_h, along_w = (
-        (slice(None), None, None),
-        (None, slice(None), None),
-        (None, None, slice(None)),
-    )
-    result = np.zeros((data.shape[0], len(gz), len(gy), len(gx)), dtype=np.float64)
-    term = np.empty_like(result)
-    # Gather each x column set on the source rows of its z slab so the y gather
-    # copies whole rows. The eight corners share four column sets.
-    slabs = [_depth_planes(data, np.minimum(z_index[cz], depth - 1)) for cz in (0, 1)]
-    columns = [
-        [slab.take(np.minimum(x_index[cx], width - 1), axis=3) for cx in (0, 1)] for slab in slabs
-    ]
-    for cz, cy, cx in _CORNERS:
-        # (x * y) * z, left to right, as in grid_sampler_3d_cpu_impl.
-        weight = (x_weight[cx][along_w] * y_weight[cy][along_h]) * z_weight[cz][along_d]
-        zi, yi, xi = z_index[cz], y_index[cy], x_index[cx]
-        values = columns[cz][cx].take(np.minimum(yi, height - 1), axis=2)
-        inside = ((zi < depth)[along_d] & (yi < height)[along_h]) & (xi < width)[along_w]
-        # Float64 weights keep the product in float64. Excluded corners contribute +0.0.
-        np.multiply(values, weight, out=term)
-        if not inside.all():
-            np.copyto(term, 0.0, where=~inside)
-        result += term
-    return result
-
-
-def _sample(
-    data: Float32Array,
-    gx: Float64Array,
-    gy: Float64Array,
-    gz: Float64Array,
-) -> Float64Array:
-    """Trilinear corners for a general grid, in ATen's weight and sum order."""
-    depth, height, width = data.shape[1:]
-    x_index, x_weight = _corners(_source_index(gx, width))
-    y_index, y_weight = _corners(_source_index(gy, height))
-    z_index, z_weight = _corners(_source_index(gz, depth))
-    corners = [
-        (z_index[cz], y_index[cy], x_index[cx], (x_weight[cx] * y_weight[cy]) * z_weight[cz])
-        for cz, cy, cx in _CORNERS
-    ]
-    shape = np.broadcast_shapes(gx.shape, gy.shape, gz.shape)
-    result = np.zeros((data.shape[0], *shape), dtype=np.float64)
-    for zi, yi, xi, weight in corners:
-        inside = (zi < depth) & (yi < height) & (xi < width)
-        values = data[
-            :,
-            np.minimum(zi, depth - 1),
-            np.minimum(yi, height - 1),
-            np.minimum(xi, width - 1),
-        ].astype(np.float64)
-        result += np.where(inside, values * weight, 0.0)
-    return result
