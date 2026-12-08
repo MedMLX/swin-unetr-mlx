@@ -286,7 +286,7 @@ def _predict(
     network: SwinUNETR, image: Float32Array, *, sw_batch_size: int = CONFIG.sw_batch_size,
     workspace: VolumeWorkspace | None = None,
 ) -> tuple[Float32Array, Runtime]:
-    """Run the bundle's windows with selected batching and optional mapped logits.
+    """Run the bundle's windows with MLX accumulation and optional mapped logits.
 
     ``image`` is the preprocessed ``(1, 1, *spatial)`` array. Returns float32 logits
     ``(1, 14, *spatial)`` and the MLX device and peak memory in bytes.
@@ -303,11 +303,14 @@ def _predict(
             network,
             overlap=CONFIG.overlap,
             workspace=workspace,
+            accumulation="mlx",
+            overlap_prediction=True,
+            check_finite=True,
         )
     except (RuntimeError, ValueError) as error:
+        if "non-finite" in str(error):
+            raise ModelExecutionError("SwinUNETR produced non-finite logits") from error
         raise ModelExecutionError(f"SwinUNETR MLX inference failed: {error}") from error
-    if not np.isfinite(logits).all():
-        raise ModelExecutionError("SwinUNETR produced non-finite logits")
     return logits, {"device": str(mx.default_device()), "peak_bytes": mx.get_peak_memory()}
 
 
