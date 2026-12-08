@@ -45,9 +45,9 @@ class SwinUNETR(ChannelLastGraph):
     checkpoint tensor names to MLX arrays. ``merging_profile`` selects the
     patch-merging phase order of the MONAI release being matched (see ``merge``).
     ``precision`` selects ``"source-fp32"`` (default, full FP32 + exact split-FP16 NAX
-    convolutions), ``"tf32"`` (M5 TF32 matmuls + NAX convolutions), or ``"fast-fp16"``
-    (FP16 NAX 3x3x3 convolutions, linear projections, and attention QKV/scores with FP32
-    normalization, softmax, patch embedding, deconv3d, and output logits).
+    convolutions), ``"tf32"`` (M5 TF32 matmuls, SDPA attention, + NAX convolutions),
+    or ``"fast-fp16"`` (FP16 NAX 3x3x3 convolutions, linear projections, deconv3d, and
+    SDPA attention with FP32 normalization, softmax, patch embedding, and output logits).
     Raises ``MissingDependencyError`` if the MLX Metal GPU is unavailable,
     ``InvalidInputError`` for an unsupported profile or precision (or when ``tf32`` is
     requested after full-FP32 matmul was already fixed), and ``ValueError`` for a
@@ -78,8 +78,10 @@ class SwinUNETR(ChannelLastGraph):
         self.merging_profile = merging_profile
         self.precision = precision
         self._attention_masks: dict[
-            tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]], Array
+            tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], object], Array
         ] = {}
+        self._attention_biases: dict[tuple[str, int, int, bool], Array] = {}
+        self._deconv_weights: dict[tuple[str, object], Array] = {}
         self._nax_cache = PackedWeightCache()
         self._small_channel_weights: dict[str, Array] = {}
         self._fp16_weights: dict[str, Array] = {}
@@ -87,10 +89,43 @@ class SwinUNETR(ChannelLastGraph):
         self._compiled_instance_norm = (
             mx.compile(self._instance_norm_impl) if precision != "source-fp32" else None
         )
+        self._compiled_norm_act_fp16 = (
+            mx.compile(self._norm_act_fp16_impl) if precision == "fast-fp16" else None
+        )
+        self._compiled_add_act_fp16 = (
+            mx.compile(self._add_act_fp16_impl) if precision == "fast-fp16" else None
+        )
+        self._compiled_add_act_fp32 = (
+            mx.compile(self._add_act_fp32_impl) if precision == "fast-fp16" else None
+        )
+        self._compiled_gelu_fp16 = (
+            mx.compile(self._gelu_fp16_impl) if precision == "fast-fp16" else None
+        )
+        self._compiled_gelu_fp32 = (
+            mx.compile(self._gelu_fp32_impl) if precision == "tf32" else None
+        )
 
     def _instance_norm_impl(self, x: Array) -> Array:
-        mean = self.mx.mean(x, axis=(1, 2, 3), keepdims=True)
-        return (x - mean) * self.mx.rsqrt(self.mx.var(x, axis=(1, 2, 3), keepdims=True) + 1e-5)
+        x32 = x if x.dtype == self.mx.float32 else x.astype(self.mx.float32)
+        mean = self.mx.mean(x32, axis=(1, 2, 3), keepdims=True)
+        return (x32 - mean) * self.mx.rsqrt(self.mx.var(x32, axis=(1, 2, 3), keepdims=True) + 1e-5)
+
+    def _norm_act_fp16_impl(self, x: Array) -> Array:
+        y = self._instance_norm_impl(x)
+        return self.mx.where(y >= 0, y, y * 0.01).astype(self.mx.float16)
+
+    def _add_act_fp32_impl(self, y: Array, x: Array) -> Array:
+        summed = y + x
+        return self.mx.where(summed >= 0, summed, summed * 0.01)
+
+    def _add_act_fp16_impl(self, y: Array, x: Array) -> Array:
+        return self._add_act_fp32_impl(y, x).astype(self.mx.float16)
+
+    def _gelu_fp32_impl(self, y: Array) -> Array:
+        return 0.5 * y * (1 + self.mx.erf(y * (2**-0.5)))
+
+    def _gelu_fp16_impl(self, y: Array) -> Array:
+        return self._gelu_fp32_impl(y.astype(self.mx.float32)).astype(self.mx.float16)
 
     def instance_norm(self, x: Array) -> Array:
         """Normalize each sample and channel over the spatial axes (eps 1e-5, no affine)."""
@@ -160,7 +195,14 @@ class SwinUNETR(ChannelLastGraph):
                 return nax_conv3d(x, packed, bias, layout="ndhwc", mx=mx)
 
         depth = int(x.shape[1])
-        if weight.ndim != 5 or padding != 1 or stride != 1 or groups != 1 or depth <= _DEPTH_SLAB:
+        if (
+            weight.ndim != 5
+            or weight.shape[2] != 3
+            or padding != 1
+            or stride != 1
+            or groups != 1
+            or depth <= _DEPTH_SLAB
+        ):
             w_in = self._weight_for(f"{name}.weight", x.dtype)
             axes = (0, *range(2, w_in.ndim), 1)
             operation = mx.conv3d if w_in.ndim == 5 else mx.conv2d
@@ -198,25 +240,50 @@ class SwinUNETR(ChannelLastGraph):
         x_fp32 = x if x.dtype == self.mx.float32 else x.astype(self.mx.float32)
         return super().layer_norm(x_fp32, name)
 
-    def residual3d(self, x: Array, name: str) -> Array:
+    def residual3d(self, x: Array, name: str, *, out_dtype: object = None) -> Array:
         """Apply a MONAI ``UnetResBlock`` with FP32 instance normalization."""
         if self.precision != "fast-fp16":
             return super().residual3d(x, name)
         mx = self.mx
-
-        def activate(v: Array) -> Array:
-            return mx.where(v >= 0, v, v * 0.01)
-
-        c1_in = x if int(x.shape[-1]) == 1 else x.astype(mx.float16)
-        c1_out = self.conv(c1_in, f"{name}.conv1.conv", padding=1).astype(mx.float32)
-        y = activate(self.instance_norm(c1_out))
-        y = self.instance_norm(
-            self.conv(y.astype(mx.float16), f"{name}.conv2.conv", padding=1).astype(mx.float32)
+        assert (
+            self._compiled_norm_act_fp16 is not None
+            and self._compiled_instance_norm is not None
+            and self._compiled_add_act_fp16 is not None
+            and self._compiled_add_act_fp32 is not None
         )
+        x_conv = x if (int(x.shape[-1]) == 1 or x.dtype == mx.float16) else x.astype(mx.float16)
+        y = self._compiled_norm_act_fp16(self.conv(x_conv, f"{name}.conv1.conv", padding=1))
+        y = self._compiled_instance_norm(self.conv(y, f"{name}.conv2.conv", padding=1))
         if f"{name}.conv3.conv.weight" in self.w:
-            c3_in = x if int(x.shape[-1]) == 1 else x.astype(mx.float16)
-            x = self.instance_norm(self.conv(c3_in, f"{name}.conv3.conv").astype(mx.float32))
-        return activate(y + x)
+            skip = self._compiled_instance_norm(self.conv(x_conv, f"{name}.conv3.conv"))
+        else:
+            skip = x if x.dtype == mx.float32 else x.astype(mx.float32)
+        if out_dtype == mx.float16:
+            return self._compiled_add_act_fp16(y, skip)
+        return self._compiled_add_act_fp32(y, skip)
+
+    def deconv3d(self, x: Array, name: str) -> Array:
+        """Upsample 2x per spatial axis with ``<name>.weight`` (Torch ``[I, O, 2, 2, 2]``)."""
+        if self.precision == "source-fp32":
+            return super().deconv3d(x, name)
+        mx = self.mx
+        dtype = x.dtype
+        cache_key = (name, dtype)
+        proj = self._deconv_weights.get(cache_key)
+        if proj is None:
+            weight = self._weight_for(f"{name}.weight", dtype)
+            in_channels, out_channels = int(weight.shape[0]), int(weight.shape[1])
+            proj = mx.contiguous(
+                mx.reshape(mx.transpose(weight, (0, 2, 3, 4, 1)), (in_channels, 8 * out_channels))
+            )
+            self._deconv_weights[cache_key] = proj
+        b, d, h, w, _ = (int(s) for s in x.shape)
+        out_channels = int(proj.shape[1]) // 8
+        y = mx.reshape(x @ proj, (b, d, h, w, 2, 2, 2, out_channels))
+        return mx.reshape(
+            mx.transpose(y, (0, 1, 4, 2, 5, 3, 6, 7)),
+            (b, 2 * d, 2 * h, 2 * w, out_channels),
+        )
 
     @staticmethod
     def partition(x: Array, window: tuple[int, ...]) -> Array:
@@ -251,7 +318,12 @@ class SwinUNETR(ChannelLastGraph):
         )
 
     def mask(
-        self, shape: tuple[int, ...], window: tuple[int, ...], shift: tuple[int, ...]
+        self,
+        shape: tuple[int, ...],
+        window: tuple[int, ...],
+        shift: tuple[int, ...],
+        *,
+        dtype: object = None,
     ) -> Array:
         """Additive attention mask ``(n_windows, N, N)`` for shifted windows.
 
@@ -260,20 +332,30 @@ class SwinUNETR(ChannelLastGraph):
         lifetime; the fixed 96^3 graph uses three geometries across all batches.
         Callers must not modify the shared result.
         """
-        key = (shape, window, shift)
+        mx = self.mx
+        target_dtype = mx.float32 if dtype is None else dtype
+        key = (shape, window, shift, target_dtype)
         cached = self._attention_masks.get(key)
         if cached is not None:
             return cached
-        values = np.zeros((1, *shape, 1), dtype=np.float32)
-        slices = [
-            (slice(-w), slice(-w, -s), slice(-s, None)) for w, s in zip(window, shift, strict=True)
-        ]
-        for i, region in enumerate(product(*slices)):
-            values[(slice(None), *region, slice(None))] = i
-        values = self.partition(self.mx.array(values), window)[..., 0]
-        mask = self.mx.where(values[:, None, :] == values[:, :, None], 0.0, -100.0)
-        self._attention_masks[key] = mask
-        return mask
+        fp32_key = (shape, window, shift, mx.float32)
+        fp32_mask = self._attention_masks.get(fp32_key)
+        if fp32_mask is None:
+            values = np.zeros((1, *shape, 1), dtype=np.float32)
+            slices = [
+                (slice(-w), slice(-w, -s), slice(-s, None))
+                for w, s in zip(window, shift, strict=True)
+            ]
+            for i, region in enumerate(product(*slices)):
+                values[(slice(None), *region, slice(None))] = i
+            partitioned = self.partition(mx.array(values), window)[..., 0]
+            fp32_mask = mx.where(partitioned[:, None, :] == partitioned[:, :, None], 0.0, -100.0)
+            self._attention_masks[fp32_key] = fp32_mask
+        if target_dtype == mx.float32:
+            return fp32_mask
+        casted = fp32_mask.astype(mx.float16 if target_dtype == mx.float16 else mx.float32)
+        self._attention_masks[key] = casted
+        return casted
 
     def attention(self, x: Array, name: str, heads: int, mask: Array | None) -> Array:
         """Apply window self-attention with relative-position bias and an optional shift mask.
@@ -288,39 +370,48 @@ class SwinUNETR(ChannelLastGraph):
         qkv = mx.reshape(self.linear(x, f"{name}.qkv"), (b, n, 3, heads, c // heads))
         qkv = mx.transpose(qkv, (2, 0, 3, 1, 4))
         scale = (c // heads) ** -0.5
-        index = mx.reshape(self.w[f"{name}.relative_position_index"][:n, :n], (-1,))
-        bias = self.w[f"{name}.relative_position_bias_table"][index]
-        bias = mx.transpose(mx.reshape(bias, (n, n, heads)), (2, 0, 1))[None]
+        bias_key = (name, n, heads, is_fp16)
+        bias = self._attention_biases.get(bias_key)
+        if bias is None:
+            index = mx.reshape(self.w[f"{name}.relative_position_index"][:n, :n], (-1,))
+            bias_val = self.w[f"{name}.relative_position_bias_table"][index]
+            bias_val = mx.transpose(mx.reshape(bias_val, (n, n, heads)), (2, 0, 1))[None]
+            bias = bias_val.astype(mx.float16) if is_fp16 else bias_val
+            self._attention_biases[bias_key] = bias
         if mask is not None and b % mask.shape[0]:
             raise ValueError("Window batch must contain complete spatial shift-mask groups")
-        if is_fp16:
+        if is_fp16 or self.precision == "tf32":
             q, k, v = qkv[0], qkv[1], qkv[2]
-            bias16 = bias.astype(mx.float16)
-            mask16 = mask.astype(mx.float16) if mask is not None else None
-            windows_per_group = max(1, (128 * 1024**2) // (2 * heads * n * n))
-            parts: list[Array] = []
-            for start in range(0, b, windows_per_group):
-                stop = min(start + windows_per_group, b)
-                if mask16 is not None:
-                    indices = mx.arange(start, stop) % mask16.shape[0]
-                    attn_mask = bias16 + mx.take(mask16, indices, axis=0)[:, None]
-                else:
-                    attn_mask = bias16
-                part = mx.fast.scaled_dot_product_attention(
-                    q[start:stop],
-                    k[start:stop],
-                    v[start:stop],
-                    scale=scale,
-                    mask=attn_mask,
+            if mask is None:
+                attended = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=bias)
+            else:
+                mask_t = (
+                    mask if (not is_fp16 or mask.dtype == mx.float16) else mask.astype(mx.float16)
                 )
-                mx.eval(part)
-                parts.append(part)
+                nw = int(mask_t.shape[0])
+                attn_mask = bias + mask_t[:, None]
+                if b == nw:
+                    attended = mx.fast.scaled_dot_product_attention(
+                        q, k, v, scale=scale, mask=attn_mask
+                    )
+                else:
+                    parts = [
+                        mx.fast.scaled_dot_product_attention(
+                            q[start : start + nw],
+                            k[start : start + nw],
+                            v[start : start + nw],
+                            scale=scale,
+                            mask=attn_mask,
+                        )
+                        for start in range(0, b, nw)
+                    ]
+                    attended = mx.concatenate(parts, axis=0)
         else:
             q, k, v = qkv[0] * scale, qkv[1], qkv[2]
             # Windows are independent. Keep source scaling, bias, finite -100 mask
             # and softmax arithmetic while capping each FP32 score matrix at 64 MiB.
             windows_per_group = max(1, (64 * 1024**2) // (4 * heads * n * n))
-            parts = []
+            parts: list[Array] = []
             for start in range(0, b, windows_per_group):
                 stop = min(start + windows_per_group, b)
                 score = q[start:stop] @ mx.swapaxes(k[start:stop], -2, -1)
@@ -331,7 +422,7 @@ class SwinUNETR(ChannelLastGraph):
                 part = mx.softmax(score, axis=-1) @ v[start:stop]
                 mx.eval(part)
                 parts.append(part)
-        attended = mx.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
+            attended = mx.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
         y = mx.reshape(mx.transpose(attended, (0, 2, 1, 3)), (b, n, c))
         return self.linear(y, f"{name}.proj")
 
@@ -358,7 +449,9 @@ class SwinUNETR(ChannelLastGraph):
         mask = None
         if any(shift):
             y = mx.roll(y, tuple(-s for s in shift), (1, 2, 3))
-            mask = self.mask(shape[1:4], window, shift)
+            mask = self.mask(
+                shape[1:4], window, shift, dtype=mx.float16 if is_fp16 else mx.float32
+            )
         y = self.attention(self.partition(y, window), f"{name}.attn", heads, mask)
         y = self.reverse(y, window, shape)
         if any(shift):
@@ -368,9 +461,10 @@ class SwinUNETR(ChannelLastGraph):
         if is_fp16:
             norm2 = norm2.astype(mx.float16)
         y = self.linear(norm2, f"{name}.mlp.linear1")
-        if is_fp16:
-            y_fp32 = y.astype(mx.float32)
-            y = (0.5 * y_fp32 * (1 + mx.erf(y_fp32 * (2**-0.5)))).astype(mx.float16)
+        if self._compiled_gelu_fp16 is not None:
+            y = self._compiled_gelu_fp16(y)
+        elif self._compiled_gelu_fp32 is not None:
+            y = self._compiled_gelu_fp32(y)
         else:
             y = 0.5 * y * (1 + mx.erf(y * (2**-0.5)))  # exact (erf) GELU, as torch.nn.GELU
         return x + self.linear(y, f"{name}.mlp.linear2")
@@ -405,12 +499,13 @@ class SwinUNETR(ChannelLastGraph):
         """Run the network on an admitted float32 window using Metal."""
         require_metal(self.mx)
         self.require_input(x, (1, 96, 96, 96))
-        # MLX convolutions are channels-last: NCDHW in, NDHWC inside, NCDHW out.
-        x = self.mx.transpose(x, (0, 2, 3, 4, 1))
+        mx = self.mx
+        is_fp16 = self.precision == "fast-fp16"
+        x = mx.transpose(x, (0, 2, 3, 4, 1))
         hidden = self.conv(x, "swinViT.patch_embed.proj", stride=2)
         states = [self.layer_norm(hidden)]
-        if self.precision == "fast-fp16":
-            hidden = hidden.astype(self.mx.float16)
+        if is_fp16:
+            hidden = hidden.astype(mx.float16)
         for level in range(1, 5):
             name = f"swinViT.layers{level}.0"
             for block in range(2):
@@ -419,13 +514,26 @@ class SwinUNETR(ChannelLastGraph):
                 )
             hidden = self.merge(hidden, f"{name}.downsample")
             states.append(self.layer_norm(hidden))
-        skips = [self.residual3d(x, "encoder1.layer")]
-        skips.extend(self.residual3d(states[i], f"encoder{i + 2}.layer") for i in range(3))
-        skips.append(states[3])
-        hidden = self.residual3d(states[4], "encoder10.layer")
-        for level, skip in zip(range(5, 0, -1), reversed(skips), strict=True):
-            hidden = self.deconv3d(hidden, f"decoder{level}.transp_conv.conv")
-            hidden = self.residual3d(
-                self.mx.concatenate([hidden, skip], axis=-1), f"decoder{level}.conv_block"
+        del hidden
+        skip_dtype = mx.float16 if is_fp16 else mx.float32
+        skips = [self.residual3d(x, "encoder1.layer", out_dtype=skip_dtype)]
+        del x
+        for i in range(3):
+            skips.append(
+                self.residual3d(states.pop(0), f"encoder{i + 2}.layer", out_dtype=skip_dtype)
             )
-        return self.mx.transpose(self.conv(hidden, "out.conv.conv"), (0, 4, 1, 2, 3))
+        state3 = states.pop(0)
+        skips.append(state3.astype(mx.float16) if is_fp16 else state3)
+        del state3
+        hidden = self.residual3d(states.pop(0), "encoder10.layer", out_dtype=skip_dtype)
+        del states
+        for level in range(5, 0, -1):
+            hidden = self.deconv3d(hidden, f"decoder{level}.transp_conv.conv")
+            skip = skips.pop()
+            combined = mx.concatenate([hidden, skip], axis=-1)
+            del skip
+            out_dtype = mx.float32 if level == 1 else skip_dtype
+            hidden = self.residual3d(combined, f"decoder{level}.conv_block", out_dtype=out_dtype)
+            del combined
+        del skips
+        return mx.transpose(self.conv(hidden, "out.conv.conv"), (0, 4, 1, 2, 3))

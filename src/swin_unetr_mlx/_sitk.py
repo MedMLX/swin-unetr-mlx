@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Protocol, cast
 
 import SimpleITK
-from medmlx_core.typing import HostArray
 
 
 class Image(Protocol):
@@ -35,12 +34,6 @@ class ImageFileReader(Image, Protocol):
 class SimpleITKModule(Protocol):
     def ImageFileReader(self) -> ImageFileReader:
         """Create a reader supporting header-only geometry inspection."""
-        ...
-    def ReadImage(self, fileName: str) -> Image:
-        """Read an image from a file."""
-        ...
-    def GetArrayFromImage(self, image: Image) -> HostArray:
-        """Copy image voxels into a NumPy array."""
         ...
 
 

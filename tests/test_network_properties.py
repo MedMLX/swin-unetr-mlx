@@ -1,0 +1,189 @@
+"""Property tests for chunked window attention and depth-slab 3D convolutions."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from medmlx_core.typing import MlxRuntime
+
+    from swin_unetr_mlx._types import Array
+
+import numpy as np
+import pytest
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
+from medmlx_core import nax_conv
+
+from swin_unetr_mlx._arrays import Float32Array, Int32Array
+from swin_unetr_mlx.network import Precision, SwinUNETR
+
+
+def _reference_attention(
+    weights: dict[str, Float32Array],
+    index_table: Int32Array,
+    x: Float32Array,
+    heads: int,
+    mask: Float32Array | None,
+) -> Float32Array:
+    """Unchunked FP32 reference for window multi-head attention."""
+    b, n, c = x.shape
+    head_dim = c // heads
+    qkv = x @ weights["attn.qkv.weight"].T + weights["attn.qkv.bias"]
+    qkv = qkv.reshape(b, n, 3, heads, head_dim).transpose(2, 0, 3, 1, 4)
+    q, k, v = qkv[0] * (head_dim**-0.5), qkv[1], qkv[2]
+    scores = q @ np.swapaxes(k, -2, -1)
+    idx = index_table[:n, :n].reshape(-1)
+    bias = weights["attn.relative_position_bias_table"][idx].reshape(n, n, heads).transpose(2, 0, 1)
+    scores = scores + bias[None]
+    if mask is not None:
+        nw = mask.shape[0]
+        scores = scores.reshape(b // nw, nw, heads, n, n) + mask[None, :, None]
+        scores = scores.reshape(b, heads, n, n)
+    scores = scores - scores.max(axis=-1, keepdims=True)
+    probs = np.exp(scores)
+    probs = probs / probs.sum(axis=-1, keepdims=True)
+    attended = (probs @ v).transpose(0, 2, 1, 3).reshape(b, n, c)
+    return cast(
+        Float32Array,
+        (attended @ weights["attn.proj.weight"].T + weights["attn.proj.bias"]).astype(np.float32),
+    )
+
+
+@settings(
+    deadline=None,
+    max_examples=20,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+@given(
+    tokens=st.integers(2, 12),
+    heads=st.integers(1, 3),
+    head_dim=st.integers(2, 6),
+    nw=st.integers(1, 3),
+    batch_mult=st.integers(1, 3),
+    shifted=st.booleans(),
+    precision=st.sampled_from(("source-fp32", "fast-fp16")),
+    seed=st.integers(0, 10_000),
+)
+def test_chunked_attention_matches_unchunked_reference(
+    mx: MlxRuntime,
+    tokens: int,
+    heads: int,
+    head_dim: int,
+    nw: int,
+    batch_mult: int,
+    shifted: bool,
+    precision: Precision,
+    seed: int,
+) -> None:
+    """Window attention matches an unchunked reference across batch multiples and masks."""
+    rng = np.random.default_rng(seed)
+    c = heads * head_dim
+    b = nw * batch_mult
+    table_rows = 13**3
+    np_weights: dict[str, Float32Array] = {
+        "attn.qkv.weight": rng.normal(0.0, 0.2, size=(3 * c, c)).astype(np.float32),
+        "attn.qkv.bias": rng.normal(0.0, 0.1, size=(3 * c,)).astype(np.float32),
+        "attn.proj.weight": rng.normal(0.0, 0.2, size=(c, c)).astype(np.float32),
+        "attn.proj.bias": rng.normal(0.0, 0.1, size=(c,)).astype(np.float32),
+        "attn.relative_position_bias_table": rng.normal(
+            0.0, 0.1, size=(table_rows, heads)
+        ).astype(np.float32),
+    }
+    index_table = rng.integers(0, table_rows, size=(tokens, tokens), dtype=np.int32)
+    x_np = rng.normal(0.0, 0.5, size=(b, tokens, c)).astype(np.float32)
+    mask_np: Float32Array | None = None
+    if shifted:
+        mask_np = np.where(
+            rng.random((nw, tokens, tokens)) > 0.3, np.float32(0.0), np.float32(-100.0)
+        ).astype(np.float32)
+
+    mx_weights: dict[str, Array] = {key: mx.array(value) for key, value in np_weights.items()}
+    mx_weights["attn.relative_position_index"] = mx.array(index_table)
+    net = SwinUNETR(mx_weights, mx=mx, precision=precision)
+    x_mx = mx.array(x_np)
+    if precision == "fast-fp16":
+        x_mx = x_mx.astype(mx.float16)
+    mask_mx = mx.array(mask_np) if mask_np is not None else None
+
+    actual = net.attention(x_mx, "attn", heads, mask_mx)
+    mx.eval(actual)
+    expected = _reference_attention(np_weights, index_table, x_np, heads, mask_np)
+    tol = 5e-3 if precision == "fast-fp16" else 1e-5
+    np.testing.assert_allclose(np.asarray(actual, dtype=np.float32), expected, atol=tol, rtol=tol)
+
+
+def test_attention_rejects_incomplete_shift_mask_groups(mx: MlxRuntime) -> None:
+    """A window batch that does not divide into complete shift-mask groups raises ValueError."""
+    c = 6
+    tokens = 4
+    mx_weights = {
+        "attn.qkv.weight": mx.zeros((3 * c, c), dtype=mx.float32),
+        "attn.qkv.bias": mx.zeros((3 * c,), dtype=mx.float32),
+        "attn.proj.weight": mx.zeros((c, c), dtype=mx.float32),
+        "attn.proj.bias": mx.zeros((c,), dtype=mx.float32),
+        "attn.relative_position_index": mx.zeros((tokens, tokens), dtype=mx.int32),
+        "attn.relative_position_bias_table": mx.zeros((13**3, 2), dtype=mx.float32),
+    }
+    net = SwinUNETR(mx_weights, mx=mx)
+    with pytest.raises(ValueError, match="complete spatial shift-mask groups"):
+        net.attention(mx.zeros((3, tokens, c), dtype=mx.float32), "attn", 2, mx.zeros((2, 4, 4)))
+
+
+@settings(
+    deadline=None,
+    max_examples=20,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+@given(
+    batch=st.integers(1, 2),
+    depth=st.integers(2, 26),
+    height=st.integers(2, 4),
+    width=st.integers(2, 4),
+    in_channels=st.integers(2, 4),
+    out_channels=st.integers(2, 4),
+    has_bias=st.booleans(),
+    use_nax=st.booleans(),
+    seed=st.integers(0, 10_000),
+)
+def test_depth_slab_conv_matches_full_conv3d(
+    mx: MlxRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+    batch: int,
+    depth: int,
+    height: int,
+    width: int,
+    in_channels: int,
+    out_channels: int,
+    has_bias: bool,
+    use_nax: bool,
+    seed: int,
+) -> None:
+    """12-plane depth-slab and NAX 3x3x3 convolutions match full-volume same-padded conv3d."""
+    rng = np.random.default_rng(seed)
+    x_np = rng.normal(0.0, 0.5, size=(batch, depth, height, width, in_channels)).astype(np.float32)
+    w_np = rng.normal(0.0, 0.2, size=(out_channels, in_channels, 3, 3, 3)).astype(np.float32)
+    mx_weights = {"c.weight": mx.array(w_np)}
+    if has_bias:
+        b_np = rng.normal(0.0, 0.1, size=(out_channels,)).astype(np.float32)
+        mx_weights["c.bias"] = mx.array(b_np)
+
+    if not use_nax:
+        monkeypatch.setenv(nax_conv.DISABLE_ENV, "0")
+    else:
+        monkeypatch.delenv(nax_conv.DISABLE_ENV, raising=False)
+
+    net = SwinUNETR(mx_weights, mx=mx, precision="source-fp32")
+    x_mx = mx.array(x_np)
+    actual = net.conv(x_mx, "c", padding=1, stride=1, groups=1)
+    w_ndhwc = mx.transpose(mx_weights["c.weight"], (0, 2, 3, 4, 1))
+    expected = mx.conv3d(x_mx, w_ndhwc, stride=1, padding=1)
+    if has_bias:
+        expected = expected + mx_weights["c.bias"]
+    mx.eval(actual, expected)
+    np.testing.assert_allclose(
+        np.asarray(actual, dtype=np.float32),
+        np.asarray(expected, dtype=np.float32),
+        atol=1e-5,
+        rtol=1e-5,
+    )

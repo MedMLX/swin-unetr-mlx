@@ -38,7 +38,9 @@ def _image(tmp_path: Path, case: str) -> Path:
 def test_transforms_match_the_bundle(tmp_path: Path, case: str) -> None:
     """Compare preprocessing and inverse transforms with recorded MONAI cases."""
     arrays = recording("medmlx_btcv").arrays
-    data, affine = transforms.read_itk(_image(tmp_path, case))
+    path = _image(tmp_path, case)
+    data = read_volume(path).data
+    _, affine = transforms.read_itk_geometry(path)
     image, inverse = medmlx.preprocess(data, affine)
     assert image.dtype == np.float32
     if case == "axis":
@@ -189,7 +191,6 @@ def test_run_requires_reader_geometry_agreement(
         assert "conflicting NIfTI geometry" in str(raised.value)
         return
     reference = sform * np.r_[[millimetres] * 3, 1.0][:, None]
-    np.testing.assert_allclose(transforms.read_itk(path)[1], reference, rtol=1e-6, atol=1e-3)
     header_shape, header_affine = transforms.read_itk_geometry(path)
     assert header_shape == data.shape
     np.testing.assert_allclose(header_affine, reference, rtol=1e-6, atol=1e-3)

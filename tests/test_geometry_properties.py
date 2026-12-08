@@ -3,10 +3,19 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
+from pathlib import Path
+from typing import cast
 
+import medmlx_core.weights as core_weights
 import numpy as np
-from hypothesis import example, given
+import pytest
+from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
+from medmlx_core.errors import InvalidInputError
+from medmlx_core.metal_resample import bundle_resample
+from medmlx_core.transforms import axis_codes, orient
+from medmlx_core.volumes import read_volume, write_like, write_volume
 
 from swin_unetr_mlx import medmlx, transforms
 
@@ -16,6 +25,7 @@ _SIGN = st.sampled_from((-1, 1))
 _UPSAMPLE = st.integers(1, 3)
 
 
+@settings(deadline=None)
 @given(
     shape=_SHAPE,
     permutation=st.permutations((0, 1, 2)),
@@ -75,6 +85,7 @@ def test_oblique_axis_reorientation_preserves_voxel_locations(
     )
 
 
+@settings(deadline=None)
 @given(shape=_SHAPE, factors=st.tuples(_UPSAMPLE, _UPSAMPLE, _UPSAMPLE))
 def test_spacing_preserves_centers_on_an_oblique_grid(
     shape: tuple[int, int, int], factors: tuple[int, int, int]
@@ -100,6 +111,7 @@ def test_spacing_preserves_centers_on_an_oblique_grid(
     np.testing.assert_array_equal(sampled[indices], values, strict=True)
 
 
+@settings(deadline=None)
 @given(
     shape=_SHAPE,
     restored_shape=_SHAPE,
@@ -142,7 +154,9 @@ def test_restore_cropped_probabilities_on_an_oblique_grid(
     source_w = np.clip(0.5 * w + 0.25, 0, shape[2] - 1)
     expected = (source_d + 2 * source_h - source_w < threshold).astype(np.float32)
 
-    mask, affine = transforms.invert_spacing(cropped, source, record, channel_argmax=True)
+    mask, affine, _ = transforms.spatial_resample(
+        cropped, source, record.src_affine, record.orig_size, channel_argmax=True
+    )
     np.testing.assert_array_equal(mask, expected[None], strict=True)
     np.testing.assert_array_equal(affine, target, strict=True)
 
@@ -159,8 +173,200 @@ def test_restore_preserves_the_bundle_winner_at_a_rounding_boundary() -> None:
     probabilities[2:] = (1 - probabilities[0] - probabilities[1]) / 12
     record = transforms.Resampling(np.diag([0.5, 1.0, 1.0, 1.0]), (3, 7, 1))
 
-    mask, _ = transforms.invert_spacing(
-        probabilities, np.eye(4), record, channel_argmax=True
+    mask, _, _ = transforms.spatial_resample(
+        probabilities, np.eye(4), record.src_affine, record.orig_size, channel_argmax=True
     )
 
     assert mask[0, 1, 3, 0] == 1
+
+
+@settings(deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(
+    shift_mm=st.floats(min_value=0.002, max_value=10.0, allow_nan=False, allow_infinity=False),
+    origin_mm=st.sampled_from((10.0, 5000.0)),
+    angle_deg=st.integers(1, 30),
+    unit=st.sampled_from(("mm", "meter", "micron")),
+    agree=st.booleans(),
+)
+@example(shift_mm=0.0625, origin_mm=10.0, angle_deg=1, unit="meter", agree=False)
+@example(shift_mm=0.003, origin_mm=5000.0, angle_deg=1, unit="mm", agree=False)
+def test_nifti_geometry_agreement_property(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shift_mm: float,
+    origin_mm: float,
+    angle_deg: int,
+    unit: str,
+    agree: bool,
+) -> None:
+    """Accept matching ITK/NiBabel forms across units and reject any >1e-3 mm disagreement."""
+    scale = {"mm": 1.0, "meter": 1e-3, "micron": 1e3}[unit]
+    rad = np.deg2rad(float(angle_deg))
+    c, s = np.cos(rad), np.sin(rad)
+    qform_mm = np.eye(4, dtype=np.float64)
+    qform_mm[:3, :3] = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]) @ np.diag(
+        (1.0, 1.2, 2.0)
+    )
+    qform_mm[:3, 3] = (origin_mm, -20.0, 30.0)
+    sform_mm = qform_mm.copy()
+    if not agree:
+        sform_mm[0, 3] += shift_mm
+
+    data = np.zeros((3, 3, 3), dtype=np.float32)
+    seed_path = tmp_path / "seed.nii.gz"
+    write_volume(seed_path, data, np.eye(4, dtype=np.float64), dtype=np.float32)
+    source = read_volume(seed_path, dtype=None)
+    header = source.header.copy()
+    header.set_xyzt_units(unit)
+    header.set_qform(qform_mm * np.r_[[scale] * 3, 1.0][:, None], 1)
+    # ITK can use either coded form depending on their difference in the file's units.
+    header.set_sform(sform_mm * np.r_[[scale] * 3, 1.0][:, None], 2)
+    path = tmp_path / "geom.nii.gz"
+    write_like(path, data, replace(source, header=header), dtype=np.float32)
+
+    nib_vol = read_volume(path)
+    _, itk_affine = transforms.read_itk_geometry(path)
+    called = False
+
+    def fail_if_loaded(_weights: Path) -> None:
+        nonlocal called
+        called = True
+        raise RuntimeError("reached weights")
+
+    weights_dir = tmp_path / "weights"
+    weights_dir.mkdir(exist_ok=True)
+    (weights_dir / "swinunetr.safetensors").write_bytes(b"placeholder")
+    monkeypatch.setattr(medmlx, "load_network", fail_if_loaded)
+
+    difference_mm = np.abs(itk_affine - nib_vol.affine).max()
+    if agree:
+        assert difference_mm <= 1e-3
+    if difference_mm <= 1e-3:
+        with pytest.raises(RuntimeError, match="reached weights"):
+            medmlx.run(
+                image_path=path,
+                weights_path=weights_dir,
+                output_dir=tmp_path / "out",
+                overwrite=True,
+            )
+        assert called
+    else:
+        with pytest.raises(InvalidInputError, match="conflicting NIfTI geometry"):
+            medmlx.run(
+                image_path=path,
+                weights_path=weights_dir,
+                output_dir=tmp_path / "out",
+                overwrite=True,
+            )
+        assert not called
+
+
+@settings(deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(
+    bad_kind=st.sampled_from((
+        "sw_batch_nonpos",
+        "sw_batch_bool",
+        "streaming_nonbool",
+        "overwrite_nonbool",
+        "missing_image",
+        "existing_output",
+        "missing_scratch",
+    )),
+    bad_batch=st.integers(-5, 0),
+    use_path=st.booleans(),
+)
+def test_run_validates_inputs_before_weights_lookup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_kind: str,
+    bad_batch: int,
+    use_path: bool,
+) -> None:
+    """Invalid runner arguments and missing inputs fail before weights resolution."""
+
+    def no_download(model_id: str) -> Path:
+        raise AssertionError(f"weights lookup reached for {model_id}")
+
+    monkeypatch.setattr(core_weights, "weights_dir", no_download)
+    image = tmp_path / ("absent.nii.gz" if bad_kind == "missing_image" else "ct.nii.gz")
+    if bad_kind != "missing_image" and not image.exists():
+        write_volume(image, np.zeros((3, 3, 3), dtype=np.float32), np.eye(4), dtype=np.float32)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir(exist_ok=True)
+    existing = out_dir / "mask.nii.gz"
+    if bad_kind == "existing_output":
+        existing.write_bytes(b"old")
+    elif existing.exists():
+        existing.unlink()
+
+    image_arg: str | Path = image if use_path else str(image)
+    out_arg: str | Path = out_dir if use_path else str(out_dir)
+
+    with pytest.raises(InvalidInputError):
+        if bad_kind == "sw_batch_nonpos":
+            medmlx.run(image_path=image_arg, output_dir=out_arg, sw_batch_size=bad_batch)
+        elif bad_kind == "sw_batch_bool":
+            medmlx.run(
+                image_path=image_arg, output_dir=out_arg, sw_batch_size=cast(int, True)
+            )
+        elif bad_kind == "streaming_nonbool":
+            medmlx.run(image_path=image_arg, output_dir=out_arg, streaming=cast(bool, 1))
+        elif bad_kind == "overwrite_nonbool":
+            medmlx.run(image_path=image_arg, output_dir=out_arg, overwrite=cast(bool, "yes"))
+        elif bad_kind == "missing_scratch":
+            medmlx.run(
+                image_path=image_arg,
+                output_dir=out_arg,
+                streaming=True,
+                scratch_dir=tmp_path / "absent_scratch",
+            )
+        else:
+            medmlx.run(image_path=image_arg, output_dir=out_arg)
+
+
+@settings(deadline=None)
+@given(
+    channels=st.integers(2, 14),
+    shape=st.tuples(st.integers(1, 4), st.integers(1, 4), st.integers(1, 4)),
+    seed=st.integers(0, 10_000),
+    factors=st.tuples(st.integers(1, 2), st.integers(1, 2), st.integers(1, 2)),
+)
+def test_chunked_softmax_argmax_matches_full_channel_restoration(
+    channels: int,
+    shape: tuple[int, int, int],
+    seed: int,
+    factors: tuple[int, int, int],
+) -> None:
+    """In-place softmax and chunked softmax+argmax postprocessing match full-channel resample."""
+    rng = np.random.default_rng(seed)
+    # Well-separated winning logits avoid Metal/CPU tie-break differences in the test oracle.
+    logits = rng.normal(0.0, 1.0, size=(channels, *shape)).astype(np.float32)
+    winners = rng.integers(0, channels, size=shape)
+    for c in range(channels):
+        logits[c] = np.where(winners == c, logits[c] + 8.0, logits[c])
+
+    out_of_place = transforms.softmax(logits)
+    in_place = logits.copy()
+    returned = transforms.softmax(in_place, out=in_place)
+    assert returned is in_place
+    np.testing.assert_array_equal(in_place, out_of_place, strict=True)
+    np.testing.assert_allclose(out_of_place.sum(axis=0), 1.0, rtol=1e-5, atol=1e-6)
+
+    target = np.diag([1.0, 1.0, 1.0, 1.0])
+    source = target @ np.diag((*factors, 1.0))
+    restored_shape = tuple((n - 1) * f + 1 for n, f in zip(shape, factors, strict=True))
+    inverse: medmlx.Inverse = (
+        source.copy(),
+        transforms.Resampling(source, restored_shape),
+        target.copy(),
+    )
+    chunked_labels = medmlx.postprocess(logits, inverse)
+    full_probs, restored_affine = bundle_resample(
+        out_of_place, target, source, restored_shape, arithmetic="paired", argmax=False
+    )
+    ref_labels, _ = orient(
+        full_probs.argmax(axis=0, keepdims=True).astype(np.float32),
+        restored_affine,
+        axis_codes(source),
+    )
+    np.testing.assert_array_equal(chunked_labels, ref_labels[0], strict=True)

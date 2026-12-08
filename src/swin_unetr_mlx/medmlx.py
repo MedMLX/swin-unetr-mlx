@@ -164,7 +164,7 @@ def run(
         predicted = time.perf_counter()
         mask = postprocess(logits[0], inverse)
         del logits
-    _validate_mask(mask, shape)
+    labels_present = _validate_mask(mask, shape)
     publish({
         mask_path: lambda partial: write_volume(
             partial, mask, reader_affine, dtype=np.dtype(CONFIG.output_dtype).type
@@ -185,7 +185,7 @@ def run(
             "weights_revision": weights_revision(weights.parent),
             "bundle": BUNDLE,
             "labels": {str(value): name for value, name in LABELS.items()},
-            "labels_present": sorted(int(value) for value in np.unique(mask)),
+            "labels_present": labels_present,
             "input_shape": list(shape),
             "network_input_shape": list(image.shape[2:]),
             "network_spacing_mm": list(CONFIG.pixdim),
@@ -216,7 +216,7 @@ def preprocess(
 ) -> tuple[Float32Array, Inverse]:
     """``EnsureChannelFirstd`` through ``EnsureTyped``: RAS, 1.5 x 1.5 x 2 mm, [0, 1].
 
-    ``data`` is the float32 CT in HU, ``(X, Y, Z)`` as read by ``transforms.read_itk``,
+    ``data`` is the float32 CT in HU, ``(X, Y, Z)`` as read by ``medmlx_core.volumes.read_volume``,
     with its RAS ``affine``. It is reoriented to RAS, resampled to the bundle's spacing
     (mm), then clipped to -175..250 HU and scaled to [0, 1]. Returns the
     ``(1, 1, *spatial)`` float32 network input and the record ``Invertd`` reverses:
@@ -260,7 +260,7 @@ def _validate_geometry(itk_affine: Float64Array, nibabel_affine: Float64Array, r
     forms are float32) means the voxel-to-RAS mapping used for preprocessing and the
     written mask is the one both readers report.
     """
-    if not np.allclose(itk_affine, nibabel_affine, rtol=1e-6, atol=1e-3):
+    if not np.allclose(itk_affine, nibabel_affine, rtol=0, atol=1e-3):
         raise InvalidInputError(
             f"{role} has conflicting NIfTI geometry: ITK affine "
             f"{np.round(itk_affine, 4).tolist()} differs from NiBabel affine "
@@ -301,12 +301,14 @@ def _predict(
     return logits, {"device": str(mx.default_device()), "peak_bytes": mx.get_peak_memory()}
 
 
-def _validate_mask(mask: Float32Array, shape: tuple[int, int, int]) -> None:
-    """Check the bundle's source-grid and label contracts before publishing a mask."""
+def _validate_mask(mask: Float32Array, shape: tuple[int, int, int]) -> list[int]:
+    """Check the bundle's source-grid and label contracts and return sorted present labels."""
     if tuple(mask.shape) != shape:
         raise ModelExecutionError(f"SwinUNETR mask shape {mask.shape} is not the input {shape}")
-    if not set(np.unique(mask).tolist()) <= set(LABELS):
+    unique_values = np.unique(mask).tolist()
+    if not set(unique_values) <= set(LABELS):
         raise ModelExecutionError("SwinUNETR exported labels outside the bundle contract")
+    return sorted(int(value) for value in unique_values)
 
 
 __all__ = ["MODEL", "OUTPUT_NAME", "run"]

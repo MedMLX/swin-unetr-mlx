@@ -37,8 +37,38 @@ scores differently. The regression for the cropped `2 × 7 × 1` grid records
 label 1 at index `(1, 3, 0)` with the bundle arithmetic. The shared sampler
 ties there at float32 and selects label 0.
 
-Run `z3 tests/proofs/geometry.smt2` to refute the seven violations above and
-`python -m pytest tests/test_geometry_properties.py tests/test_medmlx.py` to
-exercise array layouts, exact labels, affines, and the pinned MONAI fixtures.
-The solver models exact integer or real arithmetic and compares scores after
-rounding. The tests exercise the floating-point implementation.
+## Swin network indexing
+
+For an arbitrary spatial extent `v >= 1`, `block()` sets window size
+`w = min(7, v)` and padding `p = (w - v % w) % w`, so the padded extent
+`P = v + p` is a positive multiple of `w`. `partition()` and `reverse()`
+factor `P` into `n_win * w` windows via `(win, loc) <-> win * w + loc`, and
+the unpadding slice `[:v]` stays inside `[0, P)` and preserves every input
+voxel.
+
+When an axis is shifted (`v > 7`, `w = 7`, `s = 3`, `n_win >= 2`), `mask()`
+partitions `[0, P)` into `[0, P - w)`, `[P - w, P - s)`, and `[P - s, P)`.
+Under cyclic shift `-s`, tokens in the same window share a region index if and
+only if both or neither wrapped around the boundary, and the resulting additive
+mask (`0.0` vs `-100.0`) is symmetric and zero on the diagonal.
+
+In `merge()`, odd-side padding `p = v % 2` gives an even extent `P = v + p`,
+and the 2x strided phases `(idx, phase) <-> 2 * idx + phase` form a bijection
+onto `[0, P)`. Under `monai-1.6`, the eight `(i, j, k)` phases injectively cover
+all eight sub-voxel positions of each `2x2x2` cell (`monai-1.4` retains the
+legacy repeated phases).
+
+For same-padded `3x3x3` convolutions falling back to `mx.conv3d` with depth
+`D > 12`, `conv()` processes 12-plane output slabs `[start, stop)` from input
+slice `[max(start - 1, 0), min(stop + 1, D))` with left/right boundary halo
+flags `start == 0` and `stop == D`. The padded slab has length
+`(stop - start) + 2`, and every kernel tap `kd in {0, 1, 2}` hits zero padding
+when out of bounds and exact source plane `start + dz + kd - 1` otherwise.
+
+Run `z3 tests/proofs/geometry.smt2` and `z3 tests/proofs/swin_network.smt2`
+(or `python -m pytest tests/proofs/test_proofs.py`) to refute the geometry and
+Swin network violations, and `python -m pytest tests/test_geometry_properties.py tests/test_medmlx.py tests/test_network_properties.py`
+to exercise array layouts, exact labels, affines, network equivalence, and the
+pinned MONAI fixtures. The solver models exact integer or real arithmetic and
+compares scores after rounding. The tests exercise the floating-point
+implementation.

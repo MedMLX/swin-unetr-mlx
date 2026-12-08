@@ -38,19 +38,6 @@ class Resampling:
     orig_size: tuple[int, ...]
 
 
-def read_itk(path: Path) -> tuple[Float32Array, Float64Array]:
-    """``LoadImage(reader="ITKReader")``: float32 voxels in (x, y, z) order and the RAS affine.
-
-    As MONAI's ``ITKReader``: the ITK array is transposed from (z, y, x), and the
-    LPS affine ``direction @ diag(spacing)`` with the origin is flipped to RAS.
-    """
-    from swin_unetr_mlx._sitk import sitk
-
-    image = sitk.ReadImage(str(path))
-    data = sitk.GetArrayFromImage(image).T.astype(np.float32, copy=False)
-    return data, _itk_affine(image)
-
-
 def read_itk_geometry(path: Path) -> tuple[tuple[int, ...], Float64Array]:
     """Read the same ITK-selected size and RAS affine without decoding voxels."""
     from swin_unetr_mlx._sitk import sitk
@@ -80,24 +67,6 @@ def spacing(
     """Resample the channel-first CT onto the bundle's MONAI spacing grid."""
     target, shape = core_transforms.spacing_grid(affine, data.shape[1:], pixdim)
     return spatial_resample(data, affine, target, shape)
-
-
-def invert_spacing(
-    data: Float32Array,
-    affine: Float64Array,
-    record: Resampling,
-    *,
-    channel_argmax: bool = False,
-) -> tuple[Float32Array, Float64Array]:
-    """``SpatialResample.inverse``: resample back to the recorded affine and size.
-
-    With ``channel_argmax`` the result is ``argmax`` of the resampled float32 values
-    (see ``spatial_resample``).
-    """
-    result, new_affine, _ = spatial_resample(
-        data, affine, record.src_affine, record.orig_size, channel_argmax=channel_argmax
-    )
-    return result, new_affine
 
 
 def spatial_resample(
