@@ -27,6 +27,31 @@ interval overlaps the 2% noise band. On both CTs, the stitched float32 logits
 before softmax and the complete written NIfTI files matched the baseline bit
 for bit.
 
+## Staged network evaluation
+
+The network evaluates each Swin level, encoder and decoder stage before building
+the next, releases the upsampled features and skip once they are concatenated,
+and evaluates each convolution of a full-resolution residual block separately.
+The operations are unchanged.
+
+Measured on an Apple M5 Max with MLX 0.32.5, with four windows per batch. On a
+768×768×101 abdominal CT, peak MLX allocation fell from **8.24 to 6.35 GB** and
+the full runner call took 23.7 s before and 24.8 s after. On HCC_063
+(512×512×99) the peak fell from 7.95 to 6.06 GB. The written masks matched byte
+for byte on both scans.
+
+For one batch of four windows from HCC_063, the logits matched bit for bit in
+every precision mode:
+
+| Precision | Peak MLX before → after (GB) | Batch time before → after (ms) |
+| --- | ---: | ---: |
+| `source-fp32` | 7.510 → 5.620 | 606 → 620 |
+| `tf32` | 8.443 → 6.312 | 620 → 640 |
+| `fast-fp16` | 7.613 → 5.157 | 372 → 377 |
+
+Each batch time is the best of three calls in one process, and each peak is the
+MLX allocator peak after a reset before the call.
+
 ## Restoring from cropped window logits
 
 A CT whose resampled grid is shorter than the 96-voxel window on one axis is

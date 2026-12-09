@@ -22,7 +22,7 @@ Segment 13 abdominal organs in CT with MONAI SwinUNETR and native MLX.
 
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
-| `swin-unetr` | 253 MB | 7.4 GB | 768×768×101 abdominal CT |
+| `swin-unetr` | 253 MB | 6.3 GB | 768×768×101 abdominal CT |
 
 ## Install
 

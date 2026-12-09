@@ -33,6 +33,9 @@ PRECISIONS: tuple[Precision, ...] = ("source-fp32", "tf32", "fast-fp16")
 
 # Output depth planes per same-padded 3D convolution slab (see ``SwinUNETR.conv``).
 _DEPTH_SLAB = 12
+# Spatial edge from which a residual block is evaluated one convolution at a time:
+# the network's 96-cubed windows at full resolution.
+_STAGED_EDGE = 96
 
 
 class SwinUNETR(ChannelLastGraph):
@@ -241,10 +244,26 @@ class SwinUNETR(ChannelLastGraph):
         return super().layer_norm(x_fp32, name)
 
     def residual3d(self, x: Array, name: str, *, out_dtype: object = None) -> Array:
-        """Apply a MONAI ``UnetResBlock`` with FP32 instance normalization."""
-        if self.precision != "fast-fp16":
-            return super().residual3d(x, name)
+        """Apply a MONAI ``UnetResBlock`` with FP32 instance normalization.
+
+        A full-resolution block evaluates each convolution and its normalization
+        before building the next, so their temporaries are not live together.
+        """
         mx = self.mx
+        staged = int(x.shape[1]) >= _STAGED_EDGE
+        if self.precision != "fast-fp16":
+            if not staged:
+                return super().residual3d(x, name)
+            # The base block's operations, evaluated one convolution at a time.
+            y = self.instance_norm(self.conv(x, f"{name}.conv1.conv", padding=1))
+            y = mx.where(y >= 0, y, y * 0.01)
+            mx.eval(y)
+            y = self.instance_norm(self.conv(y, f"{name}.conv2.conv", padding=1))
+            mx.eval(y)
+            if f"{name}.conv3.conv.weight" in self.w:
+                x = self.instance_norm(self.conv(x, f"{name}.conv3.conv"))
+            y = y + x
+            return mx.where(y >= 0, y, y * 0.01)
         assert (
             self._compiled_norm_act_fp16 is not None
             and self._compiled_instance_norm is not None
@@ -253,7 +272,11 @@ class SwinUNETR(ChannelLastGraph):
         )
         x_conv = x if (int(x.shape[-1]) == 1 or x.dtype == mx.float16) else x.astype(mx.float16)
         y = self._compiled_norm_act_fp16(self.conv(x_conv, f"{name}.conv1.conv", padding=1))
+        if staged:
+            mx.eval(y)
         y = self._compiled_instance_norm(self.conv(y, f"{name}.conv2.conv", padding=1))
+        if staged:
+            mx.eval(y)
         if f"{name}.conv3.conv.weight" in self.w:
             skip = self._compiled_instance_norm(self.conv(x_conv, f"{name}.conv3.conv"))
         else:
@@ -501,11 +524,15 @@ class SwinUNETR(ChannelLastGraph):
         self.require_input(x, (1, 96, 96, 96))
         mx = self.mx
         is_fp16 = self.precision == "fast-fp16"
+        # Each stage is evaluated before the next is built: one lazy graph for the
+        # whole forward pass keeps every stage's temporaries alive together. The
+        # operations are unchanged, so the logits are too.
         x = mx.transpose(x, (0, 2, 3, 4, 1))
         hidden = self.conv(x, "swinViT.patch_embed.proj", stride=2)
         states = [self.layer_norm(hidden)]
         if is_fp16:
             hidden = hidden.astype(mx.float16)
+        mx.eval(hidden, states[0])
         for level in range(1, 5):
             name = f"swinViT.layers{level}.0"
             for block in range(2):
@@ -514,14 +541,17 @@ class SwinUNETR(ChannelLastGraph):
                 )
             hidden = self.merge(hidden, f"{name}.downsample")
             states.append(self.layer_norm(hidden))
+            mx.eval(hidden, states[-1])
         del hidden
         skip_dtype = mx.float16 if is_fp16 else mx.float32
         skips = [self.residual3d(x, "encoder1.layer", out_dtype=skip_dtype)]
         del x
+        mx.eval(skips[0])
         for i in range(3):
             skips.append(
                 self.residual3d(states.pop(0), f"encoder{i + 2}.layer", out_dtype=skip_dtype)
             )
+            mx.eval(skips[-1])
         state3 = states.pop(0)
         skips.append(state3.astype(mx.float16) if is_fp16 else state3)
         del state3
@@ -531,9 +561,12 @@ class SwinUNETR(ChannelLastGraph):
             hidden = self.deconv3d(hidden, f"decoder{level}.transp_conv.conv")
             skip = skips.pop()
             combined = mx.concatenate([hidden, skip], axis=-1)
-            del skip
+            # Release the upsampled features and the skip once they are concatenated.
+            del skip, hidden
+            mx.eval(combined)
             out_dtype = mx.float32 if level == 1 else skip_dtype
             hidden = self.residual3d(combined, f"decoder{level}.conv_block", out_dtype=out_dtype)
             del combined
+            mx.eval(hidden)
         del skips
         return mx.transpose(self.conv(hidden, "out.conv.conv"), (0, 4, 1, 2, 3))
