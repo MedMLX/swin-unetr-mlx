@@ -16,7 +16,14 @@ import numpy as np
 from medmlx_core import request_tf32, require_tf32
 from medmlx_core.channel_last import ChannelLastGraph
 from medmlx_core.errors import InvalidInputError
+from medmlx_core.instance_norm import (
+    dual_instance_norm_add_act_ndhwc,
+    instance_norm_affine_ndhwc,
+    instance_norm_ndhwc,
+    instance_norm_ndhwc_eligible,
+)
 from medmlx_core.nax_conv import (
+    PackActivation,
     PackedWeightCache,
     nax_available,
     nax_conv3d,
@@ -38,6 +45,15 @@ _DEPTH_SLAB = 12
 _STAGED_EDGE = 96
 
 
+def _tf32_active() -> bool:
+    """Return whether this process's float32 products are TF32; MLX fixes it per process."""
+    try:
+        require_tf32()
+    except InvalidInputError:
+        return False
+    return True
+
+
 class SwinUNETR(ChannelLastGraph):
     """SwinUNETR forward pass for one 96^3 CT window.
 
@@ -52,9 +68,10 @@ class SwinUNETR(ChannelLastGraph):
     or ``"fast-fp16"`` (FP16 NAX 3x3x3 convolutions, linear projections, deconv3d, and
     SDPA attention with FP32 normalization, softmax, patch embedding, and output logits).
     Raises ``MissingDependencyError`` if the MLX Metal GPU is unavailable,
-    ``InvalidInputError`` for an unsupported profile or precision (or when ``tf32`` is
-    requested after full-FP32 matmul was already fixed), and ``ValueError`` for a
-    wrongly shaped or non-float32 input.
+    ``InvalidInputError`` for an unsupported profile or precision, for ``tf32`` requested
+    after full-FP32 matmul was already fixed, or for ``source-fp32`` or ``fast-fp16``
+    requested in a process that already runs TF32 (MLX fixes the choice for the process
+    lifetime, so start a new process), and ``ValueError`` for a wrongly shaped or non-float32 input.
     """
 
     mx: MlxRuntime
@@ -77,6 +94,11 @@ class SwinUNETR(ChannelLastGraph):
         if precision == "tf32":
             request_tf32(True)
             require_tf32()
+        elif _tf32_active():
+            raise InvalidInputError(
+                f"precision={precision!r} needs full float32 products, but this process "
+                "already runs TF32; start a new process without MLX_ENABLE_TF32=1"
+            )
         super().__init__(weights, mx=mx)
         self.merging_profile = merging_profile
         self.precision = precision
@@ -89,40 +111,12 @@ class SwinUNETR(ChannelLastGraph):
         self._small_channel_weights: dict[str, Array] = {}
         self._fp16_weights: dict[str, Array] = {}
         self._zero_biases: dict[tuple[int, object], Array] = {}
-        self._compiled_instance_norm = (
-            mx.compile(self._instance_norm_impl) if precision != "source-fp32" else None
-        )
-        self._compiled_norm_act_fp16 = (
-            mx.compile(self._norm_act_fp16_impl) if precision == "fast-fp16" else None
-        )
-        self._compiled_add_act_fp16 = (
-            mx.compile(self._add_act_fp16_impl) if precision == "fast-fp16" else None
-        )
-        self._compiled_add_act_fp32 = (
-            mx.compile(self._add_act_fp32_impl) if precision == "fast-fp16" else None
-        )
         self._compiled_gelu_fp16 = (
             mx.compile(self._gelu_fp16_impl) if precision == "fast-fp16" else None
         )
         self._compiled_gelu_fp32 = (
             mx.compile(self._gelu_fp32_impl) if precision == "tf32" else None
         )
-
-    def _instance_norm_impl(self, x: Array) -> Array:
-        x32 = x if x.dtype == self.mx.float32 else x.astype(self.mx.float32)
-        mean = self.mx.mean(x32, axis=(1, 2, 3), keepdims=True)
-        return (x32 - mean) * self.mx.rsqrt(self.mx.var(x32, axis=(1, 2, 3), keepdims=True) + 1e-5)
-
-    def _norm_act_fp16_impl(self, x: Array) -> Array:
-        y = self._instance_norm_impl(x)
-        return self.mx.where(y >= 0, y, y * 0.01).astype(self.mx.float16)
-
-    def _add_act_fp32_impl(self, y: Array, x: Array) -> Array:
-        summed = y + x
-        return self.mx.where(summed >= 0, summed, summed * 0.01)
-
-    def _add_act_fp16_impl(self, y: Array, x: Array) -> Array:
-        return self._add_act_fp32_impl(y, x).astype(self.mx.float16)
 
     def _gelu_fp32_impl(self, y: Array) -> Array:
         return 0.5 * y * (1 + self.mx.erf(y * (2**-0.5)))
@@ -132,8 +126,8 @@ class SwinUNETR(ChannelLastGraph):
 
     def instance_norm(self, x: Array) -> Array:
         """Normalize each sample and channel over the spatial axes (eps 1e-5, no affine)."""
-        if self._compiled_instance_norm is not None:
-            return self._compiled_instance_norm(x)
+        if instance_norm_ndhwc_eligible(x):
+            return instance_norm_ndhwc(x, eps=1e-5, out_dtype=self.mx.float32, mx=self.mx)
         return super().instance_norm(x)
 
     def _weight_for(self, key: str, dtype: object) -> Array:
@@ -158,8 +152,36 @@ class SwinUNETR(ChannelLastGraph):
             self._zero_biases[cache_key] = cached
         return cached
 
+    def _nax_spec(self, x: Array, name: str) -> tuple[int, int] | None:
+        mx = self.mx
+        weight = self.w[f"{name}.weight"]
+        if (
+            weight.ndim != 5
+            or tuple(int(s) for s in weight.shape[2:]) != (3, 3, 3)
+            or not nax_available(mx)
+        ):
+            return None
+        in_channels = int(weight.shape[1])
+        out_channels = int(weight.shape[0])
+        if x.dtype == mx.float32 and in_channels == 1:
+            return None
+        spatial = (int(x.shape[1]), int(x.shape[2]), int(x.shape[3]))
+        dtype_bits = 16 if x.dtype == mx.float16 else 32
+        if nax_conv3d_beneficial(spatial, in_channels, out_channels, dtype_bits=dtype_bits):
+            return in_channels, out_channels
+        return None
+
     def conv(
-        self, x: Array, name: str, *, padding: int = 0, stride: int = 1, groups: int = 1
+        self,
+        x: Array,
+        name: str,
+        *,
+        padding: int = 0,
+        stride: int = 1,
+        groups: int = 1,
+        affine: Array | None = None,
+        activation: PackActivation = "none",
+        leaky_slope: float = 0.01,
     ) -> Array:
         """Apply a named convolution using specialized Metal kernels when beneficial.
 
@@ -187,15 +209,20 @@ class SwinUNETR(ChannelLastGraph):
                 return small_channel_conv3d(
                     x, w_ndhwc, self.w.get(f"{name}.bias"), layout="ndhwc", mx=mx
                 )
-            spatial = (int(x.shape[1]), int(x.shape[2]), int(x.shape[3]))
-            dtype_bits = 16 if x.dtype == mx.float16 else 32
-            if nax_available(mx) and nax_conv3d_beneficial(
-                spatial, in_channels, out_channels, dtype_bits=dtype_bits
-            ):
+            if self._nax_spec(x, name) is not None:
                 w_in = self._weight_for(f"{name}.weight", x.dtype)
                 packed = self._nax_cache.get(w_in, layout="ncdhw", mx=mx)
                 bias = self._bias_for(name, out_channels, x.dtype)
-                return nax_conv3d(x, packed, bias, layout="ndhwc", mx=mx)
+                return nax_conv3d(
+                    x,
+                    packed,
+                    bias,
+                    layout="ndhwc",
+                    affine=affine,
+                    activation=activation,
+                    leaky_slope=leaky_slope,
+                    mx=mx,
+                )
 
         depth = int(x.shape[1])
         if (
@@ -244,46 +271,67 @@ class SwinUNETR(ChannelLastGraph):
         return super().layer_norm(x_fp32, name)
 
     def residual3d(self, x: Array, name: str, *, out_dtype: object = None) -> Array:
-        """Apply a MONAI ``UnetResBlock`` with FP32 instance normalization.
-
-        A full-resolution block evaluates each convolution and its normalization
-        before building the next, so their temporaries are not live together.
-        """
+        """Apply a MONAI ``UnetResBlock`` with native NDHWC instance norm and fused epilogues."""
         mx = self.mx
+        is_fp16 = self.precision == "fast-fp16"
         staged = int(x.shape[1]) >= _STAGED_EDGE
-        if self.precision != "fast-fp16":
-            if not staged:
-                return super().residual3d(x, name)
-            # The base block's operations, evaluated one convolution at a time.
-            y = self.instance_norm(self.conv(x, f"{name}.conv1.conv", padding=1))
-            y = mx.where(y >= 0, y, y * 0.01)
-            mx.eval(y)
-            y = self.instance_norm(self.conv(y, f"{name}.conv2.conv", padding=1))
-            mx.eval(y)
-            if f"{name}.conv3.conv.weight" in self.w:
-                x = self.instance_norm(self.conv(x, f"{name}.conv3.conv"))
-            y = y + x
-            return mx.where(y >= 0, y, y * 0.01)
-        assert (
-            self._compiled_norm_act_fp16 is not None
-            and self._compiled_instance_norm is not None
-            and self._compiled_add_act_fp16 is not None
-            and self._compiled_add_act_fp32 is not None
+        x_conv = (
+            x
+            if (not is_fp16 or int(x.shape[-1]) == 1 or x.dtype == mx.float16)
+            else x.astype(mx.float16)
         )
-        x_conv = x if (int(x.shape[-1]) == 1 or x.dtype == mx.float16) else x.astype(mx.float16)
-        y = self._compiled_norm_act_fp16(self.conv(x_conv, f"{name}.conv1.conv", padding=1))
-        if staged:
-            mx.eval(y)
-        y = self._compiled_instance_norm(self.conv(y, f"{name}.conv2.conv", padding=1))
-        if staged:
-            mx.eval(y)
-        if f"{name}.conv3.conv.weight" in self.w:
-            skip = self._compiled_instance_norm(self.conv(x_conv, f"{name}.conv3.conv"))
+        c1 = self.conv(x_conv, f"{name}.conv1.conv", padding=1)
+        c1_in = c1.astype(mx.float16) if (is_fp16 and c1.dtype != mx.float16) else c1
+        if (
+            instance_norm_ndhwc_eligible(c1)
+            and self._nax_spec(c1_in, f"{name}.conv2.conv") is not None
+        ):
+            aff1 = instance_norm_affine_ndhwc(c1, eps=1e-5, mx=mx)
+            if staged:
+                mx.eval(c1_in, aff1)
+            del c1
+            c2 = self.conv(
+                c1_in,
+                f"{name}.conv2.conv",
+                padding=1,
+                affine=aff1,
+                activation="leaky_relu",
+                leaky_slope=0.01,
+            )
+            del c1_in, aff1
         else:
-            skip = x if x.dtype == mx.float32 else x.astype(mx.float32)
-        if out_dtype == mx.float16:
-            return self._compiled_add_act_fp16(y, skip)
-        return self._compiled_add_act_fp32(y, skip)
+            y = (
+                instance_norm_ndhwc(
+                    c1,
+                    eps=1e-5,
+                    leaky_slope=0.01,
+                    out_dtype=mx.float16 if is_fp16 else mx.float32,
+                    mx=mx,
+                )
+                if instance_norm_ndhwc_eligible(c1)
+                else mx.where(
+                    (normed := self.instance_norm(c1)) >= 0, normed, normed * 0.01
+                ).astype(mx.float16 if is_fp16 else mx.float32)
+            )
+            del c1
+            if staged:
+                mx.eval(y)
+            c2 = self.conv(y, f"{name}.conv2.conv", padding=1)
+            del y
+        if staged:
+            mx.eval(c2)
+        has_conv3 = f"{name}.conv3.conv.weight" in self.w
+        skip = self.conv(x_conv, f"{name}.conv3.conv") if has_conv3 else x
+        target_dtype = mx.float16 if (is_fp16 and out_dtype == mx.float16) else mx.float32
+        return dual_instance_norm_add_act_ndhwc(
+            c2,
+            skip,
+            normalize_x=has_conv3,
+            eps=1e-5,
+            leaky_slope=0.01,
+            out_dtype=target_dtype,
+            mx=mx,
+        )
 
     def deconv3d(self, x: Array, name: str) -> Array:
         """Upsample 2x per spatial axis with ``<name>.weight`` (Torch ``[I, O, 2, 2, 2]``)."""
