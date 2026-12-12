@@ -17,7 +17,7 @@ from hypothesis import strategies as st
 from medmlx_core import nax_conv
 
 from swin_unetr_mlx._arrays import Float32Array, Int32Array
-from swin_unetr_mlx._attention import window_softmax
+from swin_unetr_mlx._attention import window_attention, window_softmax
 from swin_unetr_mlx.network import Precision, SwinUNETR
 
 
@@ -50,6 +50,31 @@ def test_full_window_probabilities_match_dense_fp32(
         dense = dense + mx.array(penalty)[:, None]
     expected = mx.softmax(dense, axis=-1)
     actual = window_softmax(scores, bias, regions, mx=mx)
+    np.testing.assert_array_equal(
+        np.asarray(actual).view(np.uint32), np.asarray(expected).view(np.uint32)
+    )
+
+
+@pytest.mark.parametrize("heads", [3, 6, 12, 24])
+@pytest.mark.parametrize("shifted", [False, True])
+def test_full_window_attention_matches_dense_fp32(
+    mx: MlxRuntime, heads: int, shifted: bool
+) -> None:
+    """Match all bits across two images, including the partial last row and key tiles."""
+    rng = np.random.default_rng(129)
+    data = mx.array(rng.standard_normal((4, 343, 3, heads, 16), dtype=np.float32))
+    bias = mx.array(rng.standard_normal((1, heads, 343, 343), dtype=np.float32))
+    groups = rng.integers(0, 27, size=(2, 343), dtype=np.uint8)
+    regions = mx.array(groups) if shifted else None
+    qkv = mx.transpose(data, (2, 0, 3, 1, 4))
+    scores = (qkv[0] * 0.25) @ mx.swapaxes(qkv[1], -2, -1) + bias
+    if shifted:
+        ids = np.tile(groups, (2, 1))
+        penalty = np.where(ids[:, :, None] == ids[:, None, :], np.float32(0), np.float32(-100))
+        scores = scores + mx.array(penalty)[:, None]
+    attended = mx.softmax(scores, axis=-1) @ qkv[2]
+    expected = mx.reshape(mx.transpose(attended, (0, 2, 1, 3)), (4, 343, heads * 16))
+    actual = window_attention(data, bias, regions, mx=mx)
     np.testing.assert_array_equal(
         np.asarray(actual).view(np.uint32), np.asarray(expected).view(np.uint32)
     )

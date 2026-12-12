@@ -31,7 +31,7 @@ from medmlx_core.nax_conv import (
 )
 from medmlx_core.small_channel_conv import small_channel_conv3d
 
-from swin_unetr_mlx._attention import window_softmax
+from swin_unetr_mlx._attention import window_attention, window_softmax
 from swin_unetr_mlx.runtime import require_metal
 
 type MergingProfile = Literal["monai-1.4", "monai-1.6"]
@@ -448,7 +448,6 @@ class SwinUNETR(ChannelLastGraph):
         b, n, c = x.shape
         is_fp16 = x.dtype == mx.float16
         qkv = mx.reshape(self.linear(x, f"{name}.qkv"), (b, n, 3, heads, c // heads))
-        qkv = mx.transpose(qkv, (2, 0, 3, 1, 4))
         scale = (c // heads) ** -0.5
         bias_key = (name, n, heads, is_fp16)
         bias = self._attention_biases.get(bias_key)
@@ -466,6 +465,14 @@ class SwinUNETR(ChannelLastGraph):
         spatial_mask = regions if regions is not None else mask
         if spatial_mask is not None and b % spatial_mask.shape[0]:
             raise ValueError("Window batch must contain complete spatial shift-mask groups")
+        # The fused kernel uses uint offsets into QKV. Larger batches use the
+        # same bounded score chunks as other non-fused FP32 projections.
+        if (
+            self.precision == "source-fp32" and qkv.dtype == mx.float32
+            and n == 343 and c == 16 * heads and mask is None and qkv.size <= 2**32
+        ):
+            return self.linear(window_attention(qkv, bias, regions, mx=mx), f"{name}.proj")
+        qkv = mx.transpose(qkv, (2, 0, 3, 1, 4))
         if is_fp16 or self.precision == "tf32":
             q, k, v = qkv[0], qkv[1], qkv[2]
             if mask is None:
