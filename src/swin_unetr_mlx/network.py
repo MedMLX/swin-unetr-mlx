@@ -31,6 +31,7 @@ from medmlx_core.nax_conv import (
 )
 from medmlx_core.small_channel_conv import small_channel_conv3d
 
+from swin_unetr_mlx._attention import window_softmax
 from swin_unetr_mlx.runtime import require_metal
 
 type MergingProfile = Literal["monai-1.4", "monai-1.6"]
@@ -105,24 +106,25 @@ class SwinUNETR(ChannelLastGraph):
         self._attention_masks: dict[
             tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], object], Array
         ] = {}
+        self._shift_regions: dict[
+            tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]], Array
+        ] = {}
         self._attention_biases: dict[tuple[str, int, int, bool], Array] = {}
         self._deconv_weights: dict[tuple[str, object], Array] = {}
         self._nax_cache = PackedWeightCache()
         self._small_channel_weights: dict[str, Array] = {}
         self._fp16_weights: dict[str, Array] = {}
         self._zero_biases: dict[tuple[int, object], Array] = {}
-        self._compiled_gelu_fp16 = (
-            mx.compile(self._gelu_fp16_impl) if precision == "fast-fp16" else None
-        )
-        self._compiled_gelu_fp32 = (
-            mx.compile(self._gelu_fp32_impl) if precision == "tf32" else None
-        )
 
-    def _gelu_fp32_impl(self, y: Array) -> Array:
-        return 0.5 * y * (1 + self.mx.erf(y * (2**-0.5)))
+        # Capture only the runtime and precision. Caching a compiled bound
+        # method would keep the entire network alive between volumes.
+        def gelu(y: Array) -> Array:
+            if precision == "fast-fp16":
+                y = y.astype(mx.float32)
+            result = 0.5 * y * (1 + mx.erf(y * (2**-0.5)))
+            return result.astype(mx.float16) if precision == "fast-fp16" else result
 
-    def _gelu_fp16_impl(self, y: Array) -> Array:
-        return self._gelu_fp32_impl(y.astype(self.mx.float32)).astype(self.mx.float16)
+        self._gelu = gelu if precision == "source-fp32" else mx.compile(gelu)
 
     def instance_norm(self, x: Array) -> Array:
         """Normalize each sample and channel over the spatial axes (eps 1e-5, no affine)."""
@@ -409,31 +411,38 @@ class SwinUNETR(ChannelLastGraph):
         cached = self._attention_masks.get(key)
         if cached is not None:
             return cached
-        fp32_key = (shape, window, shift, mx.float32)
-        fp32_mask = self._attention_masks.get(fp32_key)
-        if fp32_mask is None:
-            values = np.zeros((1, *shape, 1), dtype=np.float32)
+        regions = self._regions(shape, window, shift)
+        mask = mx.where(regions[:, None, :] == regions[:, :, None], 0.0, -100.0)
+        if target_dtype == mx.float16:
+            mask = mask.astype(mx.float16)
+        self._attention_masks[key] = mask
+        return mask
+
+    def _regions(
+        self, shape: tuple[int, ...], window: tuple[int, ...], shift: tuple[int, ...]
+    ) -> Array:
+        """Cache one region ID per token in the same order as the features."""
+        key = (shape, window, shift)
+        if key not in self._shift_regions:
+            values = np.zeros((1, *shape, 1), dtype=np.uint8)
             slices = [
                 (slice(-w), slice(-w, -s), slice(-s, None))
                 for w, s in zip(window, shift, strict=True)
             ]
             for i, region in enumerate(product(*slices)):
                 values[(slice(None), *region, slice(None))] = i
-            partitioned = self.partition(mx.array(values), window)[..., 0]
-            fp32_mask = mx.where(partitioned[:, None, :] == partitioned[:, :, None], 0.0, -100.0)
-            self._attention_masks[fp32_key] = fp32_mask
-        if target_dtype == mx.float32:
-            return fp32_mask
-        casted = fp32_mask.astype(mx.float16 if target_dtype == mx.float16 else mx.float32)
-        self._attention_masks[key] = casted
-        return casted
+            self._shift_regions[key] = self.partition(self.mx.array(values), window)[..., 0]
+        return self._shift_regions[key]
 
-    def attention(self, x: Array, name: str, heads: int, mask: Array | None) -> Array:
+    def attention(
+        self, x: Array, name: str, heads: int, mask: Array | None, *, regions: Array | None = None
+    ) -> Array:
         """Apply window self-attention with relative-position bias and an optional shift mask.
 
         ``x`` is ``(window_batches, tokens, channels)``; ``heads`` must divide
         channels. The result retains that shape. A mask has one ``(tokens,
         tokens)`` matrix per spatial window and broadcasts across image batches.
+        Full FP32 windows can supply the shift regions directly instead.
         """
         mx = self.mx
         b, n, c = x.shape
@@ -447,9 +456,15 @@ class SwinUNETR(ChannelLastGraph):
             index = mx.reshape(self.w[f"{name}.relative_position_index"][:n, :n], (-1,))
             bias_val = self.w[f"{name}.relative_position_bias_table"][index]
             bias_val = mx.transpose(mx.reshape(bias_val, (n, n, heads)), (2, 0, 1))[None]
-            bias = bias_val.astype(mx.float16) if is_fp16 else bias_val
+            bias = mx.contiguous(bias_val.astype(mx.float16) if is_fp16 else bias_val)
             self._attention_biases[bias_key] = bias
-        if mask is not None and b % mask.shape[0]:
+        if regions is not None and (
+            mask is not None or n != 343 or is_fp16 or self.precision != "source-fp32"
+            or regions.ndim != 2 or regions.shape[1] != n
+        ):
+            raise ValueError("Shift regions require full FP32 windows without a dense mask")
+        spatial_mask = regions if regions is not None else mask
+        if spatial_mask is not None and b % spatial_mask.shape[0]:
             raise ValueError("Window batch must contain complete spatial shift-mask groups")
         if is_fp16 or self.precision == "tf32":
             q, k, v = qkv[0], qkv[1], qkv[2]
@@ -479,20 +494,29 @@ class SwinUNETR(ChannelLastGraph):
                     attended = mx.concatenate(parts, axis=0)
         else:
             q, k, v = qkv[0] * scale, qkv[1], qkv[2]
-            # Windows are independent. Keep source scaling, bias, finite -100 mask
-            # and softmax arithmetic while capping each FP32 score matrix at 64 MiB.
+            # End each chunk at an image boundary to slice the shared shift mask
+            # directly. Keep at most two 64 MiB score chunks in flight.
             windows_per_group = max(1, (64 * 1024**2) // (4 * heads * n * n))
+            nw = b if spatial_mask is None else spatial_mask.shape[0]
             parts: list[Array] = []
-            for start in range(0, b, windows_per_group):
-                stop = min(start + windows_per_group, b)
-                score = q[start:stop] @ mx.swapaxes(k[start:stop], -2, -1)
-                score = score + bias
-                if mask is not None:
-                    indices = mx.arange(start, stop) % mask.shape[0]
-                    score = score + mx.take(mask, indices, axis=0)[:, None]
-                part = mx.softmax(score, axis=-1) @ v[start:stop]
-                mx.eval(part)
-                parts.append(part)
+            for image in range(0, b, nw):
+                for first in range(0, nw, windows_per_group):
+                    last = min(first + windows_per_group, nw)
+                    chunk = slice(image + first, image + last)
+                    score = q[chunk] @ mx.swapaxes(k[chunk], -2, -1)
+                    if n == 343 and mask is None:
+                        ids = None if regions is None else regions[first:last]
+                        probabilities = window_softmax(score, bias, ids, mx=mx)
+                    else:
+                        score = score + bias
+                        if mask is not None:
+                            score = score + mask[first:last, None]
+                        probabilities = mx.softmax(score, axis=-1)
+                    part = probabilities @ v[chunk]
+                    mx.async_eval(part)
+                    if parts:
+                        mx.eval(parts[-1])
+                    parts.append(part)
             attended = mx.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
         y = mx.reshape(mx.transpose(attended, (0, 2, 1, 3)), (b, n, c))
         return self.linear(y, f"{name}.proj")
@@ -518,12 +542,18 @@ class SwinUNETR(ChannelLastGraph):
         y = mx.pad(norm1, [(0, 0), *((0, p) for p in padding), (0, 0)])
         shape = tuple(y.shape)
         mask = None
+        regions = None
         if any(shift):
             y = mx.roll(y, tuple(-s for s in shift), (1, 2, 3))
-            mask = self.mask(
-                shape[1:4], window, shift, dtype=mx.float16 if is_fp16 else mx.float32
-            )
-        y = self.attention(self.partition(y, window), f"{name}.attn", heads, mask)
+            if self.precision == "source-fp32" and window == (7, 7, 7):
+                regions = self._regions(shape[1:4], window, shift)
+            else:
+                mask = self.mask(
+                    shape[1:4], window, shift, dtype=mx.float16 if is_fp16 else mx.float32
+                )
+        y = self.attention(
+            self.partition(y, window), f"{name}.attn", heads, mask, regions=regions
+        )
         y = self.reverse(y, window, shape)
         if any(shift):
             y = mx.roll(y, shift, (1, 2, 3))
@@ -532,12 +562,7 @@ class SwinUNETR(ChannelLastGraph):
         if is_fp16:
             norm2 = norm2.astype(mx.float16)
         y = self.linear(norm2, f"{name}.mlp.linear1")
-        if self._compiled_gelu_fp16 is not None:
-            y = self._compiled_gelu_fp16(y)
-        elif self._compiled_gelu_fp32 is not None:
-            y = self._compiled_gelu_fp32(y)
-        else:
-            y = 0.5 * y * (1 + mx.erf(y * (2**-0.5)))  # exact (erf) GELU, as torch.nn.GELU
+        y = self._gelu(y)
         return x + self.linear(y, f"{name}.mlp.linear2")
 
     def merge(self, x: Array, name: str) -> Array:
