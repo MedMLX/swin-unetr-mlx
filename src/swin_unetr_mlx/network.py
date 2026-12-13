@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from itertools import product
-from math import prod
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
@@ -356,38 +355,6 @@ class SwinUNETR(ChannelLastGraph):
         return mx.reshape(
             mx.transpose(y, (0, 1, 4, 2, 5, 3, 6, 7)),
             (b, 2 * d, 2 * h, 2 * w, out_channels),
-        )
-
-    @staticmethod
-    def partition(x: Array, window: tuple[int, ...]) -> Array:
-        """Split ``(B, D, H, W, C)`` into ``(B * n_windows, prod(window), C)``.
-
-        Each spatial extent must be divisible by its corresponding window size;
-        the caller pads beforehand when necessary.
-        """
-        import mlx.core as mx
-
-        b, d, h, w, c = x.shape
-        wd, wh, ww = window
-        return mx.reshape(
-            mx.transpose(
-                mx.reshape(x, (b, d // wd, wd, h // wh, wh, w // ww, ww, c)),
-                (0, 1, 3, 5, 2, 4, 6, 7),
-            ),
-            (-1, prod(window), c),
-        )
-
-    def reverse(self, x: Array, window: tuple[int, ...], shape: tuple[int, ...]) -> Array:
-        """Inverse of ``partition`` back to ``shape`` = ``(B, D, H, W, C)``."""
-        b, d, h, w, c = shape
-        wd, wh, ww = window
-        mx = self.mx
-        return mx.reshape(
-            mx.transpose(
-                mx.reshape(x, (b, d // wd, h // wh, w // ww, wd, wh, ww, c)),
-                (0, 1, 4, 2, 5, 3, 6, 7),
-            ),
-            shape,
         )
 
     def mask(

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import medmlx_core.weights as core_weights
 import numpy as np
@@ -220,7 +220,6 @@ def test_run_rejects_invalid_precision_and_cli_exposes_option(
 ) -> None:
     """Reject unknown precision before download and expose --precision via medmlx CLI."""
     import argparse
-    from typing import Literal
 
     from medmlx_core.cli import add_options
 
@@ -239,3 +238,17 @@ def test_run_rejects_invalid_precision_and_cli_exposes_option(
     add_options(parser, run)
     action = next(item for item in parser._actions if item.dest == "precision")
     assert tuple(action.choices or ()) == ("source-fp32", "tf32", "fast-fp16")
+
+
+@pytest.mark.parametrize("precision", ["source-fp32", "fast-fp16"])
+def test_non_tf32_precision_is_refused_in_a_process_running_tf32(
+    monkeypatch: pytest.MonkeyPatch, precision: Literal["source-fp32", "fast-fp16"]
+) -> None:
+    """A network with full float32 products is not built once the process runs TF32."""
+    from medmlx_core.runtime import import_mlx
+
+    from swin_unetr_mlx import network
+
+    monkeypatch.setattr(network, "require_tf32", lambda: None)
+    with pytest.raises(InvalidInputError, match="start a new process"):
+        network.SwinUNETR({}, mx=cast("MlxRuntime", import_mlx()), precision=precision)

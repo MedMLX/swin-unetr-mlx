@@ -51,6 +51,10 @@ MODEL = {
     "peak_memory_gb": 6.4,
     "summary": ("MONAI swin_unetr_btcv_segmentation: 13 abdominal organs in contrast-enhanced CT."),
     "labels": {str(value): name for value, name in LABELS.items()},
+    "example_arguments": {
+        "image_path": "abdomen_ct.nii.gz",
+        "output_dir": "swin_unetr_out",
+    },
 }
 
 
@@ -94,7 +98,9 @@ def run(
         precision: Numerical precision mode: ``"source-fp32"`` (default, full FP32 +
             exact split-FP16 NAX), ``"tf32"`` (M5 TF32 matmuls + NAX), or
             ``"fast-fp16"`` (FP16 NAX convolutions and transformer matmuls with FP32
-            normalization, softmax, and output logits).
+            normalization, softmax, and output logits). MLX fixes TF32 for the process
+            lifetime, so once a ``"tf32"`` run has happened, ``"source-fp32"`` and
+            ``"fast-fp16"`` are refused in that process.
 
     Returns:
         ``{"outputs": {"mask": path}, "artifacts": {"mask": ...}, "details": {...}}``. The
@@ -105,7 +111,8 @@ def run(
 
     Raises:
         InvalidInputError: ``overwrite`` is not a bool, the output exists without
-            ``overwrite``, ``precision`` is invalid (or ``tf32`` cannot be activated),
+            ``overwrite``, ``precision`` is invalid (``tf32`` cannot be activated, or
+            another precision is requested in a process already running TF32),
             the image is rejected by ``read_volume``, or it reads with different shapes
             or affines through ITK and nibabel.
         AssetNotReadyError: ``weights_path`` is not a folder, or its

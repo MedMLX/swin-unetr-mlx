@@ -2,19 +2,21 @@
 
 # SwinUNETR
 
-Segment 13 abdominal organs in CT with MONAI SwinUNETR and native MLX.
+Segment 13 organs in abdominal CT scans with MONAI SwinUNETR.
 
-[![PyPI](https://img.shields.io/pypi/v/swin-unetr-mlx?color=555555)](https://pypi.org/project/swin-unetr-mlx/)
-[![Python](https://img.shields.io/pypi/pyversions/swin-unetr-mlx?color=555555)](https://pypi.org/project/swin-unetr-mlx/)
+[![PyPI](https://img.shields.io/pypi/v/swin-unetr-mlx)](https://pypi.org/project/swin-unetr-mlx/)
+[![Python](https://img.shields.io/pypi/pyversions/swin-unetr-mlx)](https://pypi.org/project/swin-unetr-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/swin-unetr-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-555555)](https://github.com/MedMLX/swin-unetr-mlx/blob/v0.4.2/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/swin-unetr-mlx/blob/v0.4.2/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
-[![Hugging Face](https://img.shields.io/badge/Hugging_Face-weights-555555)](https://huggingface.co/MedMLX/swin-unetr-mlx)
-[![MedMLX](https://img.shields.io/badge/MedMLX-runtime-A51C30)](https://github.com/MedMLX/medmlx)
+[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/swin-unetr-mlx)
+[![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
+
+<a href="https://medmlx.org/models/swin-unetr-mlx/"><img src="https://raw.githubusercontent.com/MedMLX/swin-unetr-mlx/main/docs/showcase.gif" alt="Axial CT slices scrolling with their organ segmentation beside a rotating 3D rendering of the segmented anatomy" width="100%"></a>
+
+<sub>Abdominal CT and 3D organ masks from [AMOS22](https://doi.org/10.5281/zenodo.7262581). Animation shared under CC BY-SA 4.0.</sub>
 
 [Model guide](https://medmlx.org/models/swin-unetr-mlx/) · [Weights](https://huggingface.co/MedMLX/swin-unetr-mlx) · [Original model](https://github.com/Project-MONAI/model-zoo)
-
-<img src="https://raw.githubusercontent.com/MedMLX/swin-unetr-mlx/main/docs/showcase.gif" alt="Axial CT slices scrolling with their organ segmentation beside a rotating 3D rendering of the segmented anatomy" width="100%">
 
 </div>
 
@@ -58,10 +60,7 @@ downloads them ahead of time. For local weights, pass the folder containing
 | `sw_batch_size` | Windows per network call, 4 by default |
 | `streaming` | `False` by default; `True` blends into temporary memory-mapped files instead of holding the logits in memory |
 | `scratch_dir` | Parent folder for the streaming maps; the system temporary folder by default |
-
-Voxels must be finite and representable in float32. Meter and micron headers are
-converted to millimeters, and unspecified units are read as millimeters. The image is
-rejected when its qform and sform headers make ITK and NiBabel disagree on the affine.
+| `precision` | `source-fp32` by default, full FP32. `tf32` uses M5 TF32 matmuls; `fast-fp16` uses FP16 convolutions and transformer matmuls with FP32 normalization, softmax and output logits |
 
 ### Outputs
 
@@ -89,6 +88,13 @@ labels present, shapes, sliding-window settings, MLX device, peak memory and tim
 | `AssetNotReadyError` | Weights are missing or mismatched |
 | `ModelExecutionError` | Inference fails |
 | `MissingDependencyError` | The host is unsupported or Metal is unavailable |
+
+### Limits
+
+- Voxels must be finite and representable in float32.
+- Meter and micron headers are converted to millimeters, and unspecified units are read as millimeters.
+- The image is rejected when its qform and sform headers make ITK and NiBabel disagree on the affine.
+- MLX fixes TF32 for the process lifetime, so after a `tf32` run, `source-fp32` and `fast-fp16` are refused in that process.
 
 ### Python API
 
