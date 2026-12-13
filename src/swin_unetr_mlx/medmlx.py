@@ -46,6 +46,9 @@ MODEL = {
     "id": "swin-unetr",
     "label": "SwinUNETR BTCV",
     "task": "segmentation",
+    "input_requirements": [{
+        "images": {"image_path": {"modality": "CT", "contrast": "enhanced", "units": "HU"}},
+    }],
     "run": "swin_unetr_mlx.medmlx:run",
     # Measured MLX peak for a 768x768x101 abdominal CT; larger inputs need more.
     "peak_memory_gb": 6.4,
