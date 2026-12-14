@@ -4,13 +4,13 @@
 
 Segment 13 abdominal organs in CT with MONAI SwinUNETR and native MLX.
 
-[![PyPI](https://img.shields.io/pypi/v/swin-unetr-mlx?color=555555)](https://pypi.org/project/swin-unetr-mlx/)
-[![Python](https://img.shields.io/pypi/pyversions/swin-unetr-mlx?color=555555)](https://pypi.org/project/swin-unetr-mlx/)
+[![PyPI](https://img.shields.io/pypi/v/swin-unetr-mlx)](https://pypi.org/project/swin-unetr-mlx/)
+[![Python](https://img.shields.io/pypi/pyversions/swin-unetr-mlx)](https://pypi.org/project/swin-unetr-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/swin-unetr-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-555555)](https://github.com/MedMLX/swin-unetr-mlx/blob/v0.4.2/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/swin-unetr-mlx/blob/v0.4.2/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
-[![Hugging Face](https://img.shields.io/badge/Hugging_Face-weights-555555)](https://huggingface.co/MedMLX/swin-unetr-mlx)
-[![MedMLX](https://img.shields.io/badge/MedMLX-runtime-A51C30)](https://github.com/MedMLX/medmlx)
+[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/swin-unetr-mlx)
+[![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
 
 [Model guide](https://medmlx.org/models/swin-unetr-mlx/) · [Weights](https://huggingface.co/MedMLX/swin-unetr-mlx) · [Original model](https://github.com/Project-MONAI/model-zoo)
 
