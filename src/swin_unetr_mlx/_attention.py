@@ -87,11 +87,11 @@ def window_softmax(
 # A threadgroup owns eight queries for one head. The only score storage is
 # an 8 x 344 tile, including the zero key that completes the last fragment.
 _WINDOW = r"""
-constexpr uint N = 343, PITCH = 344, C = 16 * H;
+constexpr uint N = 343, PITCH = 344, PLANE = N * 16;
 const uint row0 = threadgroup_position_in_grid.x * 8;
 const uint window = threadgroup_position_in_grid.y;
 const uint head = threadgroup_position_in_grid.z;
-const uint base = window * N * 3 * C + head * 16;
+const uint base = (window * H + head) * 3 * PLANE;
 const uint group = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
 const uint row = ((lane >> 2) & 4) | ((lane >> 1) & 3);
@@ -100,10 +100,10 @@ threadgroup float weights[8][PITCH];
 threadgroup float maxima[8][3], totals[8][3];
 using tile = metal::simdgroup_float8x8;
 
-// Q, K and V share one contiguous projection in token order.
+// Each head has three contiguous 343 x 16 planes in Q, K, V order.
 tile q[2];
 for (uint k = 0; k < 2; ++k) {
-    uint at = base + min(row0 + row, N - 1) * 3 * C + k * 8 + pair;
+    uint at = base + min(row0 + row, N - 1) * 16 + k * 8 + pair;
     q[k].thread_elements()[0] = qkv[at] * 0.25f;
     q[k].thread_elements()[1] = qkv[at + 1] * 0.25f;
 }
@@ -113,9 +113,9 @@ for (uint block = group; block < 43; block += 3) {
     score.thread_elements()[0] = score.thread_elements()[1] = 0.0f;
     for (uint k = 0; k < 2; ++k) {
         tile kt;
-        uint at = base + C + k * 8 + row;
-        kt.thread_elements()[0] = qkv[at + key * 3 * C];
-        kt.thread_elements()[1] = qkv[at + min(key + 1, N - 1) * 3 * C];
+        uint at = base + PLANE + k * 8 + row;
+        kt.thread_elements()[0] = qkv[at + key * 16];
+        kt.thread_elements()[1] = qkv[at + min(key + 1, N - 1) * 16];
         simdgroup_multiply_accumulate(score, q[k], kt, score);
     }
     weights[row][key] = score.thread_elements()[0];
@@ -174,7 +174,7 @@ if (group < 2) {
         tile a, v;
         a.thread_elements()[0] = weights[row][key + pair];
         a.thread_elements()[1] = weights[row][key + pair + 1];
-        uint at = base + 2 * C + (key + row) * 3 * C + channel;
+        uint at = base + 2 * PLANE + (key + row) * 16 + channel;
         v.thread_elements()[0] = key + row < N ? qkv[at] : 0.0f;
         v.thread_elements()[1] = key + row < N ? qkv[at + 1] : 0.0f;
         simdgroup_multiply_accumulate(acc, a, v, acc);
@@ -209,8 +209,10 @@ def window_attention(
     nw = 1 if regions is None else regions.shape[0]
     if regions is not None and (not nw or regions.shape != (nw, tokens) or count % nw):
         raise ValueError("Expected one shift region per token and complete window groups")
+    # Pack once so all 43 query tiles read adjacent keys and values for their head.
+    per_head = mx.contiguous(mx.transpose(qkv, (0, 3, 2, 1, 4)))
     return _window_kernel(mx)(
-        inputs=[qkv, bias, bias if regions is None else regions],
+        inputs=[per_head, bias, bias if regions is None else regions],
         template=[("H", heads), ("NW", nw), ("SHIFTED", regions is not None)],
         grid=(43 * 96, count, heads),
         threadgroup=(96, 1, 1),

@@ -123,7 +123,7 @@ class SwinUNETR(ChannelLastGraph):
             result = 0.5 * y * (1 + mx.erf(y * (2**-0.5)))
             return result.astype(mx.float16) if precision == "fast-fp16" else result
 
-        self._gelu = gelu if precision == "source-fp32" else mx.compile(gelu)
+        self._gelu = mx.compile(gelu)
 
     def instance_norm(self, x: Array) -> Array:
         """Normalize each sample and channel over the spatial axes (eps 1e-5, no affine)."""
@@ -321,13 +321,22 @@ class SwinUNETR(ChannelLastGraph):
             del y
         if staged:
             mx.eval(c2)
-        has_conv3 = f"{name}.conv3.conv.weight" in self.w
-        skip = self.conv(x_conv, f"{name}.conv3.conv") if has_conv3 else x
+        projection = self.w.get(f"{name}.conv3.conv.weight")
+        if projection is None:
+            skip = x
+        elif (
+            self.precision == "source-fp32" and x_conv.shape[-1] == 1
+            and projection.shape[1:] == (1, 1, 1, 1) and f"{name}.conv3.conv.bias" not in self.w
+        ):
+            # Each stem shortcut channel needs just one full-precision product per voxel.
+            skip = x_conv * mx.reshape(projection, (-1,))
+        else:
+            skip = self.conv(x_conv, f"{name}.conv3.conv")
         target_dtype = mx.float16 if (is_fp16 and out_dtype == mx.float16) else mx.float32
         return dual_instance_norm_add_act_ndhwc(
             c2,
             skip,
-            normalize_x=has_conv3,
+            normalize_x=projection is not None,
             eps=1e-5,
             leaky_slope=0.01,
             out_dtype=target_dtype,
