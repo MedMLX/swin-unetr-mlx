@@ -153,11 +153,7 @@ def run(
             f"image_path reads as {reader_shape} through ITK but {shape} through nibabel"
         )
     _validate_geometry(reader_affine, volume.affine, "image_path")
-    network = (
-        load_network(weights)
-        if precision == "source-fp32"
-        else load_network(weights, precision=precision)
-    )
+    network = load_network(weights, precision=precision)
     loaded = time.perf_counter()
     image, inverse = preprocess(data, reader_affine)
     prepared = time.perf_counter()

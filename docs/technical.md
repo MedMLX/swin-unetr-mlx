@@ -238,7 +238,6 @@ on their cropped logits gave the same labels and affines on all three cases.
 The restored float32 scores differed at 31, 2, and 5 channel-voxel entries,
 respectively. A generated near tie produces a different winning label, so
 SwinUNETR uses the shared grid with the bundle's interpolation arithmetic.
-[Geometry invariants](invariants.md)
 
 The full HCC_063 export matched the pre-change NIfTI byte for byte. A
 256 × 232 × 25 crop of HCC_063 with an 18° oblique affine produced

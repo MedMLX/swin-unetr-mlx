@@ -24,6 +24,8 @@ from swin_unetr_mlx.medmlx import run
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
 
+    from swin_unetr_mlx.network import Precision
+
 CASES = ("axis", "flipped", "oblique")
 
 
@@ -196,8 +198,9 @@ def test_run_requires_reader_geometry_agreement(
     np.testing.assert_allclose(header_affine, reference, rtol=1e-6, atol=1e-3)
 
 
-def _reject_weights(weights: Path) -> None:
+def _reject_weights(weights: Path, *, precision: Precision = "source-fp32") -> None:
     """Stand in for the weights load reached only after the geometry check passes."""
+    del weights, precision
     raise AssetNotReadyError("placeholder weights", reason="placeholder", hint="")
 
 
@@ -236,8 +239,11 @@ def test_run_rejects_invalid_precision_and_cli_exposes_option(
         )
     parser = argparse.ArgumentParser()
     add_options(parser, run)
-    action = next(item for item in parser._actions if item.dest == "precision")
-    assert tuple(action.choices or ()) == ("source-fp32", "tf32", "fast-fp16")
+    base = ["--image-path", str(image), "--output-dir", str(tmp_path / "out")]
+    for choice in ("source-fp32", "tf32", "fast-fp16"):
+        assert parser.parse_args([*base, "--precision", choice]).precision == choice
+    with pytest.raises(SystemExit):
+        parser.parse_args([*base, "--precision", "bad"])
 
 
 @pytest.mark.parametrize("precision", ["source-fp32", "fast-fp16"])
@@ -251,4 +257,4 @@ def test_non_tf32_precision_is_refused_in_a_process_running_tf32(
 
     monkeypatch.setattr(network, "require_tf32", lambda: None)
     with pytest.raises(InvalidInputError, match="start a new process"):
-        network.SwinUNETR({}, mx=cast("MlxRuntime", import_mlx()), precision=precision)
+        network.SwinUNETR({}, mx=import_mlx(), precision=precision)

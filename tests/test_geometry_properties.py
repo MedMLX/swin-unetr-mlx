@@ -228,7 +228,8 @@ def test_nifti_geometry_agreement_property(
     _, itk_affine = transforms.read_itk_geometry(path)
     called = False
 
-    def fail_if_loaded(_weights: Path) -> None:
+    def fail_if_loaded(_weights: Path, *, precision: str = "source-fp32") -> None:
+        del precision
         nonlocal called
         called = True
         raise RuntimeError("reached weights")
