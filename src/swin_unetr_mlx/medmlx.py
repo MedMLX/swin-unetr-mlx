@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 import numpy as np
 from medmlx_core import request_tf32
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.files import input_file, output_targets, publish
 from medmlx_core.metal_resample import bundle_resample
@@ -44,7 +45,7 @@ _PRECISIONS = ("source-fp32", "tf32", "fast-fp16")
 BUNDLE = CONFIG.name
 LABELS = dict(enumerate(CONFIG.labels))
 
-MODEL = {
+MODEL: ModelDeclaration = {
     "id": "swin-unetr",
     "label": "SwinUNETR BTCV",
     "task": "segmentation",
@@ -53,7 +54,7 @@ MODEL = {
     }],
     "run": "swin_unetr_mlx.medmlx:run",
     # Measured MLX peak for a 768x768x101 abdominal CT; larger inputs need more.
-    "peak_memory_gb": 6.4,
+    "peak_memory_gb": 6.35,
     "summary": ("MONAI swin_unetr_btcv_segmentation: 13 abdominal organs in contrast-enhanced CT."),
     "labels": {str(value): name for value, name in LABELS.items()},
     "example_arguments": {
