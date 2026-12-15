@@ -62,7 +62,7 @@ def _compiled_gelu(mx: MlxRuntime, fast_fp16: bool) -> Callable[[Array], Array]:
 def _require_gpu(mx: MlxRuntime) -> None:
     """Reject missing Metal or a non-GPU default device at network construction."""
     hint = "Install swin-unetr-mlx on macOS Apple Silicon with an available Metal GPU."
-    if not hasattr(mx, "metal") or not mx.metal.is_available():
+    if not mx.metal.is_available():
         raise MissingDependencyError("MLX Metal GPU is not available", hint=hint)
     if mx.default_device().type != mx.gpu:
         raise MissingDependencyError("SwinUNETR requires the MLX Metal GPU device", hint=hint)

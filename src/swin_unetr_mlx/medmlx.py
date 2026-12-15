@@ -36,7 +36,7 @@ from medmlx_core.weights import weights_file, weights_revision
 
 from swin_unetr_mlx import transforms
 from swin_unetr_mlx.specification import bundle_config
-from swin_unetr_mlx.weights import apply_cache_limit, load_network
+from swin_unetr_mlx.weights import load_network
 
 CONFIG = bundle_config()
 # Source affine for ``Orientation.inverse``, resampling record, resampled affine.
@@ -136,8 +136,6 @@ def run(
     )
     if precision == "tf32":
         request_tf32(True)
-    if weights_path is None:
-        apply_cache_limit(import_mlx())
     weights = weights_file("swin-unetr", weights_path, "swinunetr.safetensors")
     started = time.perf_counter()
     data, reader_affine = _read(image_file)
@@ -171,7 +169,6 @@ class SwinUNETRModel:
         if precision == "tf32":
             request_tf32(True)
         self._mx = import_mlx()
-        apply_cache_limit(self._mx)
         weights = weights_file("swin-unetr", weights_path, "swinunetr.safetensors")
         self._precision: Literal["source-fp32", "tf32", "fast-fp16"] = precision
         self._revision = weights_revision(weights.parent)
