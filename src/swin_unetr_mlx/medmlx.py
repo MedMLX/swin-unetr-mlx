@@ -19,6 +19,7 @@ from swin_unetr_mlx._records import RunResult, Runtime
 if TYPE_CHECKING:
     from medmlx_core.volume_workspace import VolumeWorkspace
 
+    from swin_unetr_mlx._types import Array
     from swin_unetr_mlx.network import SwinUNETR
 
 import numpy as np
@@ -27,6 +28,7 @@ from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.files import input_file, output_targets, publish
 from medmlx_core.metal_resample import bundle_resample
 from medmlx_core.outputs import artifact
+from medmlx_core.runtime import import_mlx
 from medmlx_core.transforms import axis_codes, orient, scale_intensity_range
 from medmlx_core.volumes import read_volume, write_volume
 from medmlx_core.weights import weights_file, weights_revision
@@ -108,7 +110,7 @@ def run(
     Returns:
         ``{"outputs": {"mask": path}, "artifacts": {"mask": ...}, "details": {...}}``. The
         mask artifact is a ``label_map`` in ``image_physical`` space on ``image_path``'s grid,
-        labelled with the bundle's 14 classes (0 background and 13 organs). ``details`` is
+        labeled with the bundle's 14 classes (0 background and 13 organs). ``details`` is
         described by ``swin_unetr_mlx._records.Details`` and always has
         ``requires_human_review`` true.
 
@@ -137,9 +139,11 @@ def run(
     mask_path = output_targets(
         output_dir, {"mask": OUTPUT_NAME}, overwrite=overwrite, inputs=[image_file]
     )["mask"]
-    weights = weights_file("swin-unetr", weights_path, "swinunetr.safetensors")
     if precision == "tf32":
         request_tf32(True)
+    if weights_path is None:
+        import_mlx()
+    weights = weights_file("swin-unetr", weights_path, "swinunetr.safetensors")
     started = time.perf_counter()
     volume = read_volume(image_file)
     data = volume.data
@@ -170,7 +174,12 @@ def run(
         predicted = time.perf_counter()
         mask = postprocess(logits[0], inverse)
         del logits
-    labels_present = _validate_mask(mask, shape)
+    labels_present = [
+        int(label)
+        for label in np.flatnonzero(
+            np.bincount(mask.astype(np.uint8).ravel(), minlength=len(LABELS))
+        )
+    ]
     publish({
         mask_path: lambda partial: write_volume(
             partial, mask, reader_affine, dtype=np.dtype(CONFIG.output_dtype).type
@@ -275,6 +284,10 @@ def _validate_geometry(itk_affine: Float64Array, nibabel_affine: Float64Array, r
         )
 
 
+class _NonFiniteLogitsError(ModelExecutionError):
+    """Raised when a sliding-window network call produces non-finite logits."""
+
+
 def _predict(
     network: SwinUNETR, image: Float32Array, *, sw_batch_size: int = CONFIG.sw_batch_size,
     workspace: VolumeWorkspace | None = None,
@@ -288,33 +301,36 @@ def _predict(
 
     mx = network.mx
     mx.reset_peak_memory()
+    finite_flags: list[Array] = []
+
+    def checked_network(batch: Array) -> Array:
+        output = network(batch)
+        flag = mx.all(mx.isfinite(output))
+        mx.async_eval(flag)
+        finite_flags.append(flag)
+        if len(finite_flags) >= 2 and not bool(finite_flags.pop(0).item()):
+            raise _NonFiniteLogitsError("SwinUNETR produced non-finite logits")
+        return output
+
     try:
         logits = sliding_window_inference(
             np.ascontiguousarray(image, dtype=np.float32),
             CONFIG.roi_size,
             sw_batch_size,
-            network,
+            checked_network,
             overlap=CONFIG.overlap,
             workspace=workspace,
             accumulation="mlx",
             overlap_prediction=True,
-            check_finite=True,
+            check_finite=False,
         )
+        if finite_flags and not all(bool(flag.item()) for flag in finite_flags):
+            raise _NonFiniteLogitsError("SwinUNETR produced non-finite logits")
+    except _NonFiniteLogitsError:
+        raise
     except (RuntimeError, ValueError) as error:
-        if "non-finite" in str(error):
-            raise ModelExecutionError("SwinUNETR produced non-finite logits") from error
         raise ModelExecutionError(f"SwinUNETR MLX inference failed: {error}") from error
     return logits, {"device": str(mx.default_device()), "peak_bytes": mx.get_peak_memory()}
-
-
-def _validate_mask(mask: Float32Array, shape: tuple[int, int, int]) -> list[int]:
-    """Check the bundle's source-grid and label contracts and return sorted present labels."""
-    if tuple(mask.shape) != shape:
-        raise ModelExecutionError(f"SwinUNETR mask shape {mask.shape} is not the input {shape}")
-    unique_values = np.unique(mask).tolist()
-    if not set(unique_values) <= set(LABELS):
-        raise ModelExecutionError("SwinUNETR exported labels outside the bundle contract")
-    return sorted(int(value) for value in unique_values)
 
 
 __all__ = ["MODEL", "OUTPUT_NAME", "run"]

@@ -31,7 +31,6 @@ def forward_patch(network: SwinUNETR, values: HostArray) -> Float32Array:
     mx = network.mx
     result = network(mx.array(values))
     mx.eval(result)
-    mx.synchronize()
     host = cast(Float32Array, np.asarray(result))
     if host.dtype != np.float32 or not np.isfinite(host).all():
         raise RuntimeError("Network produced invalid float32 outputs")

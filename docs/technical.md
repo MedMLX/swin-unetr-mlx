@@ -143,12 +143,12 @@ above removes the copies. [NumPy 2.5.4 take implementation](https://github.com/n
 On the same M1 Max, MLX 0.32.4 setup, the full runner used the column-gather
 implementation, before the plane-range gather, for HCC_001 (512×512×36) and
 HCC_063 (512×512×99).
-The five candidates set the cache limit just around inference. Perfkit
-ran six counted rounds in balanced order and one separate warmup per
-setting and CT. Each scan ran in a fresh process. The table reports
-medians and 96.9% paired sign intervals for full-run time relative to the
-uncapped run. macOS `time -lp` measured wall time and lifetime peak physical
-footprint. The runner reported inference time and peak MLX allocation.
+The five candidates set the cache limit just around inference. Six
+counted rounds ran in balanced order, with a separate warmup per setting and CT.
+Each scan ran in a fresh process. The table reports medians and 96.9% paired sign
+intervals for full-run time relative to the uncapped run. macOS `time -lp`
+measured wall time and lifetime peak physical footprint. The runner reported
+inference time and peak MLX allocation.
 
 | HCC-TACE-Seg CT | Cache limit | Full run (s) | Inference (s) | Peak MLX (GiB) | Peak process footprint (GiB) | Footprint change | Paired full-run interval |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -203,7 +203,7 @@ checkpoint above processed HCC_063 at float32 with resident stitching and
 | Inference and stitching | 12.84 | 12.76–12.88 |
 | Postprocessing and writing | 1.27 | 1.26–1.31 |
 
-Perfkit measured three fresh processes after one uncounted warmup. MLX peak
+Three fresh processes were timed after one uncounted warmup. MLX peak
 allocation was 6.46 GiB and median peak process footprint was 16.77 GiB.
 A separate Metal System Trace in Xcode 27.2 counted 14.22 s of GPU work over
 the 16.47 s span between the first and last GPU intervals. The process ran
@@ -221,14 +221,12 @@ halo on either side. Those `mx.conv3d` calls include aligned FP32 channels
 that dispatch to implicit GEMM at batch size four.
 [MLX 0.32.5 3D convolution dispatch](https://github.com/ml-explore/mlx/blob/cfc675e9e59cb6ee29a647cf8fe87ef844eff879/mlx/backend/metal/conv.cpp#L1029-L1084)
 
-For the full case, benchmark `swin_unetr_mlx.run` with Perfkit
-`benchmark run --warmup 1 --runs 3` and `/usr/bin/time -lp`. Record the same
-call with `perfkit metal diagnose --seconds 22`. For the kernel profile,
-load the same network and evaluate an FP32 linspace from zero to one shaped
-`(4, 1, 96, 96, 96)`. Warm one forward and evaluate 12 more. Capture the
-workload with `perfkit metal record --all-processes --shader-timeline`
-using the Performance Limiters counter set, then run
-`perfkit metal kernel-times` with the workload PID.
+Full-case timings benchmarked `swin_unetr_mlx.run` across fresh processes with
+one warmup and three counted runs, recorded alongside `/usr/bin/time -lp`. For
+the kernel profile, load the same network, evaluate an FP32 linspace from zero
+to one shaped `(4, 1, 96, 96, 96)`, warm one forward pass, evaluate 12 more, and
+capture the workload under Xcode Metal System Trace with Performance Limiters
+counters.
 
 ## Shared spacing grid
 

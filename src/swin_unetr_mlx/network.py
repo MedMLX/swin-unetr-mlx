@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from functools import lru_cache
 from itertools import product
 from typing import TYPE_CHECKING, Literal
 
@@ -14,7 +15,7 @@ if TYPE_CHECKING:
 import numpy as np
 from medmlx_core import request_tf32, require_tf32
 from medmlx_core.channel_last import ChannelLastGraph
-from medmlx_core.errors import InvalidInputError
+from medmlx_core.errors import InvalidInputError, MissingDependencyError
 from medmlx_core.instance_norm import (
     dual_instance_norm_add_act_ndhwc,
     instance_norm_affine_ndhwc,
@@ -28,10 +29,10 @@ from medmlx_core.nax_conv import (
     nax_conv3d,
     nax_conv3d_beneficial,
 )
+from medmlx_core.runtime import tf32_active
 from medmlx_core.small_channel_conv import small_channel_conv3d
 
 from swin_unetr_mlx._attention import window_attention, window_softmax
-from swin_unetr_mlx.runtime import require_metal
 
 type MergingProfile = Literal["monai-1.4", "monai-1.6"]
 type Precision = Literal["source-fp32", "tf32", "fast-fp16"]
@@ -45,13 +46,26 @@ _DEPTH_SLAB = 12
 _STAGED_EDGE = 96
 
 
-def _tf32_active() -> bool:
-    """Return whether this process's float32 products are TF32; MLX fixes it per process."""
-    try:
-        require_tf32()
-    except InvalidInputError:
-        return False
-    return True
+@lru_cache(maxsize=4)
+def _compiled_gelu(mx: MlxRuntime, fast_fp16: bool) -> Callable[[Array], Array]:
+    """Compile and cache the GELU activation per runtime and FP16 precision flag."""
+
+    def gelu(y: Array) -> Array:
+        if fast_fp16:
+            y = y.astype(mx.float32)
+        result = 0.5 * y * (1 + mx.erf(y * (2**-0.5)))
+        return result.astype(mx.float16) if fast_fp16 else result
+
+    return mx.compile(gelu)
+
+
+def _require_gpu(mx: MlxRuntime) -> None:
+    """Reject missing Metal or a non-GPU default device at network construction."""
+    hint = "Install swin-unetr-mlx on macOS Apple Silicon with an available Metal GPU."
+    if not hasattr(mx, "metal") or not mx.metal.is_available():
+        raise MissingDependencyError("MLX Metal GPU is not available", hint=hint)
+    if mx.default_device().type != mx.gpu:
+        raise MissingDependencyError("SwinUNETR requires the MLX Metal GPU device", hint=hint)
 
 
 class SwinUNETR(ChannelLastGraph):
@@ -90,11 +104,11 @@ class SwinUNETR(ChannelLastGraph):
             raise InvalidInputError(f"Unsupported Swin patch-merging profile: {merging_profile}")
         if precision not in PRECISIONS:
             raise InvalidInputError(f"Unsupported SwinUNETR precision: {precision}")
-        require_metal(mx)
+        _require_gpu(mx)
         if precision == "tf32":
             request_tf32(True)
             require_tf32()
-        elif _tf32_active():
+        elif tf32_active():
             raise InvalidInputError(
                 f"precision={precision!r} needs full float32 products, but this process "
                 "already runs TF32; start a new process without MLX_ENABLE_TF32=1"
@@ -110,20 +124,12 @@ class SwinUNETR(ChannelLastGraph):
         ] = {}
         self._attention_biases: dict[tuple[str, int, int, bool], Array] = {}
         self._deconv_weights: dict[tuple[str, object], Array] = {}
+        self._conv_weights: dict[tuple[str, object], Array] = {}
         self._nax_cache = PackedWeightCache()
         self._small_channel_weights: dict[str, Array] = {}
         self._fp16_weights: dict[str, Array] = {}
         self._zero_biases: dict[tuple[int, object], Array] = {}
-
-        # Capture only the runtime and precision. Caching a compiled bound
-        # method would keep the entire network alive between volumes.
-        def gelu(y: Array) -> Array:
-            if precision == "fast-fp16":
-                y = y.astype(mx.float32)
-            result = 0.5 * y * (1 + mx.erf(y * (2**-0.5)))
-            return result.astype(mx.float16) if precision == "fast-fp16" else result
-
-        self._gelu = mx.compile(gelu)
+        self._gelu = _compiled_gelu(mx, precision == "fast-fp16")
 
     def instance_norm(self, x: Array) -> Array:
         """Normalize each sample and channel over the spatial axes (eps 1e-5, no affine)."""
@@ -140,6 +146,16 @@ class SwinUNETR(ChannelLastGraph):
                 self._fp16_weights[key] = cached
             return cached
         return weight
+
+    def _conv_weight(self, name: str, dtype: object) -> Array:
+        cache_key = (name, dtype)
+        cached = self._conv_weights.get(cache_key)
+        if cached is None:
+            w_in = self._weight_for(f"{name}.weight", dtype)
+            axes = (0, *range(2, w_in.ndim), 1)
+            cached = self.mx.transpose(w_in, axes)
+            self._conv_weights[cache_key] = cached
+        return cached
 
     def _bias_for(self, name: str, out_channels: int, dtype: object) -> Array:
         bias_key = f"{name}.bias"
@@ -234,20 +250,16 @@ class SwinUNETR(ChannelLastGraph):
             or groups != 1
             or depth <= _DEPTH_SLAB
         ):
-            w_in = self._weight_for(f"{name}.weight", x.dtype)
-            axes = (0, *range(2, w_in.ndim), 1)
-            operation = mx.conv3d if w_in.ndim == 5 else mx.conv2d
-            y = operation(
-                x, mx.transpose(w_in, axes), stride=stride, padding=padding, groups=groups
-            )
+            w_mlx = self._conv_weight(name, x.dtype)
+            operation = mx.conv3d if w_mlx.ndim == 5 else mx.conv2d
+            y = operation(x, w_mlx, stride=stride, padding=padding, groups=groups)
             bias_key = f"{name}.bias"
             if bias_key in self.w:
                 y = y + self._weight_for(bias_key, x.dtype)
             return y
 
-        w_in = self._weight_for(f"{name}.weight", x.dtype)
-        w_ndhwc = mx.transpose(w_in, (0, 2, 3, 4, 1))
-        y = mx.zeros((*x.shape[:4], int(w_in.shape[0])), dtype=x.dtype)
+        w_ndhwc = self._conv_weight(name, x.dtype)
+        y = mx.zeros((*x.shape[:4], int(w_ndhwc.shape[0])), dtype=x.dtype)
         for start in range(0, depth, _DEPTH_SLAB):
             stop = min(start + _DEPTH_SLAB, depth)
             part = x[:, max(start - 1, 0) : min(stop + 1, depth)]
@@ -576,7 +588,6 @@ class SwinUNETR(ChannelLastGraph):
 
     def __call__(self, x: Array) -> Array:
         """Run the network on an admitted float32 window using Metal."""
-        require_metal(self.mx)
         self.require_input(x, (1, 96, 96, 96))
         mx = self.mx
         is_fp16 = self.precision == "fast-fp16"

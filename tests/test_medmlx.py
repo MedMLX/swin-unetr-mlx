@@ -148,13 +148,13 @@ def _affine(spacing: tuple[float, float, float], origin: tuple[float, float, flo
 
 ORIENTED = _affine((0.8, 0.9, 2.5), (-120.5, 80.25, 300.0))
 AXIAL = np.diag([-0.8, 0.9, 2.5, 1.0])
-METRES = ORIENTED * np.r_[1e-3, 1e-3, 1e-3, 1.0][:, None]
+METERS = ORIENTED * np.r_[1e-3, 1e-3, 1e-3, 1.0][:, None]
 
-# (sform, sform_code, qform, qform_code, units, millimetres per unit, accepted)
+# (sform, sform_code, qform, qform_code, units, millimeters per unit, accepted)
 GEOMETRIES = {
     "matching_forms": (ORIENTED, 1, ORIENTED, 1, "mm", 1.0, True),
     "qform_only": (ORIENTED, 0, ORIENTED, 1, "mm", 1.0, True),
-    "metres": (METRES, 1, METRES, 1, "meter", 1000.0, True),
+    "meters": (METERS, 1, METERS, 1, "meter", 1000.0, True),
     # ITK takes the qform over an aligned (code 2) sform; NiBabel takes the sform.
     "conflicting_aligned_sform": (ORIENTED, 2, AXIAL, 1, "mm", 1.0, False),
     # ITK replaces a sheared sform with the qform.
@@ -171,9 +171,9 @@ def test_run_requires_reader_geometry_agreement(
     """Reject NIfTI forms that ITK and NiBabel map to different physical coordinates.
 
     Accepted files then fail only on the placeholder weights, and the ITK affine the
-    runner writes equals NiBabel's affine in millimetres.
+    runner writes equals NiBabel's affine in millimeters.
     """
-    sform, sform_code, qform, qform_code, units, millimetres, accepted = GEOMETRIES[case]
+    sform, sform_code, qform, qform_code, units, millimeters, accepted = GEOMETRIES[case]
     source = read_volume(_image(tmp_path, "axis"), dtype=None)
     data = source.data
     header = source.header.copy()
@@ -192,7 +192,7 @@ def test_run_requires_reader_geometry_agreement(
     if not accepted:
         assert "conflicting NIfTI geometry" in str(raised.value)
         return
-    reference = sform * np.r_[[millimetres] * 3, 1.0][:, None]
+    reference = sform * np.r_[[millimeters] * 3, 1.0][:, None]
     header_shape, header_affine = transforms.read_itk_geometry(path)
     assert header_shape == data.shape
     np.testing.assert_allclose(header_affine, reference, rtol=1e-6, atol=1e-3)
@@ -255,6 +255,6 @@ def test_non_tf32_precision_is_refused_in_a_process_running_tf32(
 
     from swin_unetr_mlx import network
 
-    monkeypatch.setattr(network, "require_tf32", lambda: None)
+    monkeypatch.setattr(network, "tf32_active", lambda: True)
     with pytest.raises(InvalidInputError, match="start a new process"):
         network.SwinUNETR({}, mx=import_mlx(), precision=precision)

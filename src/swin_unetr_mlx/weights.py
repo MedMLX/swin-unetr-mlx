@@ -6,10 +6,10 @@ from pathlib import Path
 
 from medmlx_core import request_tf32
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError
+from medmlx_core.runtime import import_mlx
 from medmlx_core.weights import load_tensors
 
 from swin_unetr_mlx.network import PRECISIONS, MergingProfile, Precision, SwinUNETR
-from swin_unetr_mlx.runtime import import_mlx
 from swin_unetr_mlx.specification import specification
 
 MODEL_ID = "swin-unetr"

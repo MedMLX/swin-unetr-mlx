@@ -17,7 +17,7 @@ def mx() -> MlxRuntime:
     """Probe and load the Apple Silicon Metal runtime for native tests."""
     try:
         probe = subprocess.run(
-            [sys.executable, "-c", "from swin_unetr_mlx.runtime import import_mlx; import_mlx()"],
+            [sys.executable, "-c", "from medmlx_core.runtime import import_mlx; import_mlx()"],
             capture_output=True,
             text=True,
             check=False,
@@ -35,6 +35,6 @@ def mx() -> MlxRuntime:
             f"stdout={probe.stdout!r}; stderr={probe.stderr!r}",
             pytrace=False,
         )
-    from swin_unetr_mlx.runtime import import_mlx
+    from medmlx_core.runtime import import_mlx
 
     return import_mlx()

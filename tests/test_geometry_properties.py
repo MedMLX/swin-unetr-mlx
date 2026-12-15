@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
+from hypothesis.extra import numpy as hnp
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.metal_resample import bundle_resample
 from medmlx_core.transforms import axis_codes, orient
@@ -21,18 +22,17 @@ from swin_unetr_mlx import medmlx, transforms
 
 _SIZE = st.integers(1, 9)
 _SHAPE = st.tuples(_SIZE, _SIZE, _SIZE)
-_SIGN = st.sampled_from((-1, 1))
 _UPSAMPLE = st.integers(1, 3)
 
 
+@pytest.mark.parametrize("signs", [(-1, 1, -1), (1, 1, 1), (-1, -1, 1)])
 @settings(deadline=None)
 @given(
     shape=_SHAPE,
     permutation=st.permutations((0, 1, 2)),
-    signs=st.tuples(_SIGN, _SIGN, _SIGN),
     angle=st.integers(3, 25),
 )
-@example(shape=(2, 1, 4), permutation=[1, 2, 0], signs=(-1, 1, -1), angle=17)
+@example(shape=(2, 1, 4), permutation=[1, 2, 0], angle=17)
 def test_oblique_axis_reorientation_preserves_voxel_locations(
     shape: tuple[int, int, int],
     permutation: Sequence[int],
@@ -111,16 +111,16 @@ def test_spacing_preserves_centers_on_an_oblique_grid(
     np.testing.assert_array_equal(sampled[indices], values, strict=True)
 
 
+@pytest.mark.parametrize("cross_axis", (-0.25, 0.25))
 @settings(deadline=None)
 @given(
     shape=_SHAPE,
     restored_shape=_SHAPE,
-    cross_axis=st.sampled_from((-0.25, 0.25)),
     offset=st.integers(-2, 2),
     threshold=st.integers(-3, 9),
 )
 @example(
-    shape=(2, 4, 3), restored_shape=(5, 6, 4), cross_axis=0.25, offset=0, threshold=2,
+    shape=(2, 4, 3), restored_shape=(5, 6, 4), offset=0, threshold=2,
 )
 def test_restore_cropped_probabilities_on_an_oblique_grid(
     shape: tuple[int, int, int],
@@ -180,24 +180,24 @@ def test_restore_preserves_the_bundle_winner_at_a_rounding_boundary() -> None:
     assert mask[0, 1, 3, 0] == 1
 
 
+@pytest.mark.parametrize("unit", ["mm", "meter", "micron"])
+@pytest.mark.parametrize("agree", [True, False])
 @settings(deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
 @given(
     shift_mm=st.floats(min_value=0.002, max_value=10.0, allow_nan=False, allow_infinity=False),
-    origin_mm=st.sampled_from((10.0, 5000.0)),
+    origin_mm=st.floats(min_value=10.0, max_value=5000.0, allow_nan=False, allow_infinity=False),
     angle_deg=st.integers(1, 30),
-    unit=st.sampled_from(("mm", "meter", "micron")),
-    agree=st.booleans(),
 )
-@example(shift_mm=0.0625, origin_mm=10.0, angle_deg=1, unit="meter", agree=False)
-@example(shift_mm=0.003, origin_mm=5000.0, angle_deg=1, unit="mm", agree=False)
+@example(shift_mm=0.0625, origin_mm=10.0, angle_deg=1)
+@example(shift_mm=0.003, origin_mm=5000.0, angle_deg=1)
 def test_nifti_geometry_agreement_property(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    unit: str,
+    agree: bool,
     shift_mm: float,
     origin_mm: float,
     angle_deg: int,
-    unit: str,
-    agree: bool,
 ) -> None:
     """Accept matching ITK/NiBabel forms across units and reject any >1e-3 mm disagreement."""
     scale = {"mm": 1.0, "meter": 1e-3, "micron": 1e3}[unit]
@@ -262,9 +262,9 @@ def test_nifti_geometry_agreement_property(
         assert not called
 
 
-@settings(deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
-@given(
-    bad_kind=st.sampled_from((
+@pytest.mark.parametrize(
+    "bad_kind",
+    [
         "sw_batch_nonpos",
         "sw_batch_bool",
         "streaming_nonbool",
@@ -272,15 +272,13 @@ def test_nifti_geometry_agreement_property(
         "missing_image",
         "existing_output",
         "missing_scratch",
-    )),
-    bad_batch=st.integers(-5, 0),
-    use_path=st.booleans(),
+    ],
 )
+@pytest.mark.parametrize("use_path", [False, True])
 def test_run_validates_inputs_before_weights_lookup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     bad_kind: str,
-    bad_batch: int,
     use_path: bool,
 ) -> None:
     """Invalid runner arguments and missing inputs fail before weights resolution."""
@@ -303,10 +301,14 @@ def test_run_validates_inputs_before_weights_lookup(
     image_arg: str | Path = image if use_path else str(image)
     out_arg: str | Path = out_dir if use_path else str(out_dir)
 
+    if bad_kind == "sw_batch_nonpos":
+        for bad_batch in (-5, -1, 0):
+            with pytest.raises(InvalidInputError):
+                medmlx.run(image_path=image_arg, output_dir=out_arg, sw_batch_size=bad_batch)
+        return
+
     with pytest.raises(InvalidInputError):
-        if bad_kind == "sw_batch_nonpos":
-            medmlx.run(image_path=image_arg, output_dir=out_arg, sw_batch_size=bad_batch)
-        elif bad_kind == "sw_batch_bool":
+        if bad_kind == "sw_batch_bool":
             medmlx.run(
                 image_path=image_arg, output_dir=out_arg, sw_batch_size=cast(int, True)
             )
@@ -329,20 +331,27 @@ def test_run_validates_inputs_before_weights_lookup(
 @given(
     channels=st.integers(2, 14),
     shape=st.tuples(st.integers(1, 4), st.integers(1, 4), st.integers(1, 4)),
-    seed=st.integers(0, 10_000),
     factors=st.tuples(st.integers(1, 2), st.integers(1, 2), st.integers(1, 2)),
+    data=st.data(),
 )
 def test_chunked_softmax_argmax_matches_full_channel_restoration(
     channels: int,
     shape: tuple[int, int, int],
-    seed: int,
     factors: tuple[int, int, int],
+    data: st.DataObject,
 ) -> None:
     """In-place softmax and chunked softmax+argmax postprocessing match full-channel resample."""
-    rng = np.random.default_rng(seed)
     # Well-separated winning logits avoid Metal/CPU tie-break differences in the test oracle.
-    logits = rng.normal(0.0, 1.0, size=(channels, *shape)).astype(np.float32)
-    winners = rng.integers(0, channels, size=shape)
+    logits = data.draw(
+        hnp.arrays(
+            np.float32,
+            shape=(channels, *shape),
+            elements=st.floats(-3.0, 3.0, width=32, allow_nan=False, allow_infinity=False),
+        )
+    )
+    winners = data.draw(
+        hnp.arrays(np.int64, shape=shape, elements=st.integers(0, channels - 1))
+    )
     for c in range(channels):
         logits[c] = np.where(winners == c, logits[c] + 8.0, logits[c])
 

@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
+from hypothesis.extra import numpy as hnp
 from medmlx_core import nax_conv
 
 from swin_unetr_mlx._arrays import Float32Array, Int32Array
@@ -209,6 +210,7 @@ def test_attention_rejects_incomplete_shift_mask_groups(mx: MlxRuntime) -> None:
         net.attention(mx.zeros((3, tokens, c), dtype=mx.float32), "attn", 2, mx.zeros((2, 4, 4)))
 
 
+@pytest.mark.parametrize("has_bias", [False, True])
 @settings(
     deadline=None,
     max_examples=20,
@@ -221,28 +223,31 @@ def test_attention_rejects_incomplete_shift_mask_groups(mx: MlxRuntime) -> None:
     width=st.integers(2, 4),
     in_channels=st.integers(2, 4),
     out_channels=st.integers(2, 4),
-    has_bias=st.booleans(),
-    seed=st.integers(0, 10_000),
+    data=st.data(),
 )
 def test_depth_slab_conv_matches_full_conv3d(
     mx: MlxRuntime,
     monkeypatch: pytest.MonkeyPatch,
+    has_bias: bool,
     batch: int,
     depth: int,
     height: int,
     width: int,
     in_channels: int,
     out_channels: int,
-    has_bias: bool,
-    seed: int,
+    data: st.DataObject,
 ) -> None:
     """12-plane depth-slab 3x3x3 convolutions match full-volume same-padded conv3d."""
-    rng = np.random.default_rng(seed)
-    x_np = rng.normal(0.0, 0.5, size=(batch, depth, height, width, in_channels)).astype(np.float32)
-    w_np = rng.normal(0.0, 0.2, size=(out_channels, in_channels, 3, 3, 3)).astype(np.float32)
+    elem = st.floats(-1.5, 1.5, width=32, allow_nan=False, allow_infinity=False)
+    x_np = data.draw(
+        hnp.arrays(np.float32, shape=(batch, depth, height, width, in_channels), elements=elem)
+    )
+    w_np = data.draw(
+        hnp.arrays(np.float32, shape=(out_channels, in_channels, 3, 3, 3), elements=elem)
+    )
     mx_weights = {"c.weight": mx.array(w_np)}
     if has_bias:
-        b_np = rng.normal(0.0, 0.1, size=(out_channels,)).astype(np.float32)
+        b_np = data.draw(hnp.arrays(np.float32, shape=(out_channels,), elements=elem))
         mx_weights["c.bias"] = mx.array(b_np)
 
     # Disable NAX so SwinUNETR.conv takes the 12-plane depth-slab fallback path for depth > 12.

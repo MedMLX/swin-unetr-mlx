@@ -69,9 +69,6 @@ constraint-dependencies = ["setuptools>=84.1.0", "filelock>=4.3.0"]
 environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 required-environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 
-[tool.uv.sources]
-medmlx-core = { git = "https://github.com/MedMLX/medmlx.git", rev = "b74877ed8c49b0afba1fb8ff9886a1dd0138b2e3", subdirectory = "packages/core" }
-
 [tool.hatch.build.targets.wheel]
 packages = ["src/swin_unetr_mlx"]
 
@@ -88,8 +85,8 @@ extend-select = ["TID251", "TID252", "ANN401"]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 
 [tool.pyright]
-include = ["src","tests"]
-extraPaths = ["src", "tests"]
+include = ["src", "tests", "scripts"]
+extraPaths = ["src", "tests", "scripts"]
 pythonVersion = "3.13"
 typeCheckingMode = "strict"
 enableTypeIgnoreComments = false

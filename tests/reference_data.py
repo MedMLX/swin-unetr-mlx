@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
 import numpy as np
+import pytest
 from fixture_contracts import Metadata
 
 from swin_unetr_mlx._arrays import NumericArray
@@ -35,9 +37,11 @@ class ReferenceRecording:
 
 def recording(name: str) -> ReferenceRecording:
     """Load a named reference archive and validate its recorded metadata."""
-    path = ROOT.parent.parent / "work/real-reference" / f"{name}.npz"
+    default = ROOT.parent.parent / "work/real-reference"
+    directory = Path(os.environ.get("MEDMLX_TEST_REFERENCES", str(default))).expanduser()
+    path = directory / f"{name}.npz"
     if not path.is_file():
-        raise FileNotFoundError(f"Missing upstream recording: {path}")
+        pytest.skip(f"Missing external upstream recording (set MEDMLX_TEST_REFERENCES): {path}")
     with np.load(path, allow_pickle=False) as data:
         return ReferenceRecording(
             {key: data[key] for key in data.files if key != "metadata"},
