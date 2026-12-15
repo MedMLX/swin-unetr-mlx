@@ -100,8 +100,34 @@ def test_run_matches_upstream(
     assert np.array_equal(data, reference.arrays["mask"]), "Saved mask differs from upstream"
 
 
+def test_loaded_model_matches_one_shot_runs(tmp_path: Path, mx: MlxRuntime) -> None:
+    """A loaded network reproduces one-shot masks for two different CTs, then rejects reuse."""
+    folder = tmp_path / "model"
+    folder.mkdir()
+    native = {k: mx.array(v) for k, v in seeded_native_weights(3).items()}
+    mx.save_safetensors(str(folder / "swinunetr.safetensors"), native)
+    runner_ct = tmp_path / "ct.nii.gz"
+    runner_ct.write_bytes(recording("runner").arrays["image_nifti"].tobytes())
+    images = (runner_ct, _image(tmp_path, "oblique"))
+    with medmlx.load_model(weights_path=str(folder)) as model:
+        loaded = [
+            model.run(image_path=str(image), output_dir=str(tmp_path / f"loaded{index}"))
+            for index, image in enumerate(images)
+        ]
+    with pytest.raises(RuntimeError):
+        model.run(image_path=str(runner_ct), output_dir=str(tmp_path / "closed"))
+    for index, (image, result) in enumerate(zip(images, loaded, strict=True)):
+        single = run(
+            image_path=str(image), weights_path=str(folder),
+            output_dir=str(tmp_path / f"single{index}"),
+        )
+        assert Path(result["outputs"]["mask"]).read_bytes() == Path(
+            single["outputs"]["mask"]
+        ).read_bytes()
+
+
 @pytest.mark.parametrize(
-    ("problem", "error"),
+("problem", "error"),
     [("torch_weights", AssetNotReadyError), ("overwrite_not_bool", InvalidInputError),
      ("existing_output", InvalidInputError), ("missing_image", InvalidInputError)],
 )

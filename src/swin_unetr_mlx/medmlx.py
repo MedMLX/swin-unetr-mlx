@@ -53,6 +53,7 @@ MODEL: ModelDeclaration = {
         "images": {"image_path": {"modality": "CT", "contrast": "enhanced", "units": "HU"}},
     }],
     "run": "swin_unetr_mlx.medmlx:run",
+    "cohort": "swin_unetr_mlx.medmlx:load_model",
     # Measured MLX peak for a 768x768x101 abdominal CT; larger inputs need more.
     "peak_memory_gb": 6.35,
     "summary": ("MONAI swin_unetr_btcv_segmentation: 13 abdominal organs in contrast-enhanced CT."),
@@ -90,6 +91,7 @@ def run(
     replaced only when ``overwrite`` is true (default false).
     The image is rejected unless NiBabel's affine, converted to millimeters, matches
     the ITK affine, so conflicting qform/sform geometry never selects a reader's choice.
+    To segment several CTs with one loaded network, use :func:`load_model`.
 
     Args:
         image_path: Finite 3D CT NIfTI in Hounsfield units, readable by NiBabel and ITK.
@@ -127,12 +129,127 @@ def run(
             labels outside 0-13.
         MissingDependencyError: The host is unsupported or the MLX Metal GPU is unavailable.
     """
+    if precision not in _PRECISIONS:
+        raise InvalidInputError(f"precision must be one of {', '.join(_PRECISIONS)}")
+    image_file, mask_path, scratch = _targets(
+        image_path, output_dir, overwrite, sw_batch_size, streaming, scratch_dir
+    )
+    if precision == "tf32":
+        request_tf32(True)
+    if weights_path is None:
+        import_mlx()
+    weights = weights_file("swin-unetr", weights_path, "swinunetr.safetensors")
+    started = time.perf_counter()
+    data, reader_affine = _read(image_file)
+    network = load_network(weights, precision=precision)
+    return _segment(
+        network, data, reader_affine, mask_path, sw_batch_size=sw_batch_size,
+        streaming=streaming, scratch=scratch, precision=precision,
+        revision=weights_revision(weights.parent), started=started,
+    )
+
+
+class SwinUNETRModel:
+    """One loaded SwinUNETR reused for serial CT volumes until :meth:`close`.
+
+    Weight admission and network construction happen once, for one ``precision``;
+    each :meth:`run` call then has the one-shot :func:`run` contract for one CT. The
+    model owns only the network: volumes, logits and masks belong to each call, and
+    MLX's buffer cache is cleared after each call. ``weights_revision`` is read at
+    loading, and each call's ``load_inputs_and_weights`` covers reading the CT only.
+    """
+
+    def __init__(
+        self,
+        *,
+        weights_path: str | Path | None = None,
+        precision: Literal["source-fp32", "tf32", "fast-fp16"] = "source-fp32",
+    ) -> None:
+        """Admit and load the checkpoint, raising like :func:`run`."""
+        if precision not in _PRECISIONS:
+            raise InvalidInputError(f"precision must be one of {', '.join(_PRECISIONS)}")
+        if precision == "tf32":
+            request_tf32(True)
+        self._mx = import_mlx()
+        weights = weights_file("swin-unetr", weights_path, "swinunetr.safetensors")
+        self._precision: Literal["source-fp32", "tf32", "fast-fp16"] = precision
+        self._revision = weights_revision(weights.parent)
+        self._network: SwinUNETR | None = load_network(weights, precision=precision)
+
+    def run(
+        self,
+        *,
+        image_path: str | Path,
+        output_dir: str | Path,
+        overwrite: bool = False,
+        sw_batch_size: int = CONFIG.sw_batch_size,
+        streaming: bool = False,
+        scratch_dir: str | Path | None = None,
+    ) -> RunResult:
+        """Segment one CT with the loaded network; see :func:`run`.
+
+        Raises:
+            RuntimeError: The model is closed.
+        """
+        network = self._network
+        if network is None:
+            raise RuntimeError("SwinUNETR model is closed")
+        image_file, mask_path, scratch = _targets(
+            image_path, output_dir, overwrite, sw_batch_size, streaming, scratch_dir
+        )
+        started = time.perf_counter()
+        try:
+            data, reader_affine = _read(image_file)
+            return _segment(
+                network, data, reader_affine, mask_path, sw_batch_size=sw_batch_size,
+                streaming=streaming, scratch=scratch, precision=self._precision,
+                revision=self._revision, started=started,
+            )
+        finally:
+            # Return this case's freed buffers so the next case starts from the
+            # resident weights alone, as a one-shot run in a new process would.
+            self._mx.clear_cache()
+
+    def close(self) -> None:
+        """Release the network; later :meth:`run` calls raise ``RuntimeError``."""
+        self._network = None
+        self._mx.clear_cache()
+
+    def __enter__(self) -> SwinUNETRModel:
+        """Return this model for a ``with`` block that closes it on exit."""
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        """Close the model."""
+        self.close()
+
+
+def load_model(
+    *,
+    weights_path: str | Path | None = None,
+    precision: Literal["source-fp32", "tf32", "fast-fp16"] = "source-fp32",
+) -> SwinUNETRModel:
+    """Load SwinUNETR once to segment several CT volumes, or for a MedMLX cohort.
+
+    ``weights_path`` and ``precision`` have their meaning in :func:`run`. Close the
+    returned model, or use it as a context manager, to release it.
+    """
+    return SwinUNETRModel(weights_path=weights_path, precision=precision)
+
+
+def _targets(
+    image_path: str | Path,
+    output_dir: str | Path,
+    overwrite: bool,
+    sw_batch_size: int,
+    streaming: bool,
+    scratch_dir: str | Path | None,
+) -> tuple[Path, Path, Path | None]:
+    """Check per-case options and return the image, mask and scratch paths."""
     if type(sw_batch_size) is not int or sw_batch_size < 1:
         raise InvalidInputError("sw_batch_size must be a positive integer")
     if type(streaming) is not bool:
         raise InvalidInputError("streaming must be boolean")
-    if precision not in _PRECISIONS:
-        raise InvalidInputError(f"precision must be one of {', '.join(_PRECISIONS)}")
     scratch = Path(scratch_dir).expanduser() if scratch_dir is not None else None
     if streaming and scratch is not None and not scratch.is_dir():
         raise InvalidInputError("scratch_dir must name an existing directory")
@@ -140,12 +257,11 @@ def run(
     mask_path = output_targets(
         output_dir, {"mask": OUTPUT_NAME}, overwrite=overwrite, inputs=[image_file]
     )["mask"]
-    if precision == "tf32":
-        request_tf32(True)
-    if weights_path is None:
-        import_mlx()
-    weights = weights_file("swin-unetr", weights_path, "swinunetr.safetensors")
-    started = time.perf_counter()
+    return image_file, mask_path, scratch
+
+
+def _read(image_file: Path) -> tuple[Float32Array, Float64Array]:
+    """Read the CT and return its data and ITK affine after the reader agreement checks."""
     volume = read_volume(image_file)
     data = volume.data
     shape = (int(data.shape[0]), int(data.shape[1]), int(data.shape[2]))
@@ -158,7 +274,24 @@ def run(
             f"image_path reads as {reader_shape} through ITK but {shape} through nibabel"
         )
     _validate_geometry(reader_affine, volume.affine, "image_path")
-    network = load_network(weights, precision=precision)
+    return data, reader_affine
+
+
+def _segment(
+    network: SwinUNETR,
+    data: Float32Array,
+    reader_affine: Float64Array,
+    mask_path: Path,
+    *,
+    sw_batch_size: int,
+    streaming: bool,
+    scratch: Path | None,
+    precision: str,
+    revision: str | None,
+    started: float,
+) -> RunResult:
+    """Run the sliding window over one read CT, then write and describe its mask."""
+    shape = (int(data.shape[0]), int(data.shape[1]), int(data.shape[2]))
     loaded = time.perf_counter()
     image, inverse = preprocess(data, reader_affine)
     prepared = time.perf_counter()
@@ -198,7 +331,7 @@ def run(
             )
         },
         "details": {
-            "weights_revision": weights_revision(weights.parent),
+            "weights_revision": revision,
             "bundle": BUNDLE,
             "labels": {str(value): name for value, name in LABELS.items()},
             "labels_present": labels_present,
@@ -334,4 +467,4 @@ def _predict(
     return logits, {"device": str(mx.default_device()), "peak_bytes": mx.get_peak_memory()}
 
 
-__all__ = ["MODEL", "OUTPUT_NAME", "run"]
+__all__ = ["MODEL", "OUTPUT_NAME", "SwinUNETRModel", "load_model", "run"]
