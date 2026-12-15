@@ -24,7 +24,7 @@ Segment 13 abdominal organs in CT with MONAI SwinUNETR and native MLX.
 
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
-| `swin-unetr` | 253 MB | 6.3 GB | 768×768×101 abdominal CT |
+| `swin-unetr` | 253 MB | 6.3 GB measured, 6.4 GB declared to MedMLX | 768×768×101 abdominal CT |
 
 ## Install
 
@@ -115,7 +115,7 @@ logits = forward_patch(network, np.zeros((1, 1, 96, 96, 96), dtype=np.float32))
 Use the [MedMLX MCP server](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `swin-unetr` from an MCP client. Weights download on first use.
 
 ```sh
-uv tool install --python 3.13 "medmlx[segment,mcp]"
+uv tool install --python 3.13 --with "medmlx-core>=0.3.6,<0.3.7" "medmlx[segment,mcp]"
 MEDMLX="$(uv tool dir --bin --color never)/medmlx"
 mkdir -p "$HOME/medmlx-work"
 claude mcp add --scope user medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-work"
