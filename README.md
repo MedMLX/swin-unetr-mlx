@@ -16,7 +16,7 @@ Segment 13 organs in abdominal CT scans with MONAI SwinUNETR.
 
 <sub>Abdominal CT and 3D organ masks from [AMOS22](https://doi.org/10.5281/zenodo.7262581). Animation shared under CC BY-SA 4.0.</sub>
 
-[Model guide](https://medmlx.org/models/swin-unetr-mlx/) · [Weights](https://huggingface.co/MedMLX/swin-unetr-mlx) · [Original model](https://github.com/Project-MONAI/model-zoo)
+[Model guide](https://medmlx.org/models/swin-unetr-mlx/) · [Get started with MedMLX](https://medmlx.org/get-started/) · [Weights](https://huggingface.co/MedMLX/swin-unetr-mlx) · [Original model](https://github.com/Project-MONAI/model-zoo)
 
 </div>
 
