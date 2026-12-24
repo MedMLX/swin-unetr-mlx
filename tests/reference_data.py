@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import cast
 
 import numpy as np
-import pytest
 from fixture_contracts import Metadata
 
 from swin_unetr_mlx._arrays import NumericArray
@@ -41,7 +40,7 @@ def recording(name: str) -> ReferenceRecording:
     directory = Path(os.environ.get("MEDMLX_TEST_REFERENCES", str(default))).expanduser()
     path = directory / f"{name}.npz"
     if not path.is_file():
-        pytest.skip(f"Missing external upstream recording (set MEDMLX_TEST_REFERENCES): {path}")
+        raise FileNotFoundError(f"{path} is missing. Record it as described in tests/README.md")
     with np.load(path, allow_pickle=False) as data:
         return ReferenceRecording(
             {key: data[key] for key in data.files if key != "metadata"},
