@@ -10,12 +10,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
 import medmlx_core.weights as core_weights
+import nibabel as nib
 import numpy as np
 import pytest
 from fixture_contracts import RunnerMetadata
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError
 from medmlx_core.outputs import validate_outputs
-from medmlx_core.volumes import read_volume, write_like, write_volume
+from medmlx_core.volumes import read_volume, write_like
 from reference_data import recording, seeded_native_weights
 
 from swin_unetr_mlx import medmlx, transforms
@@ -237,7 +238,7 @@ def test_runner_rejects_invalid_source_values_before_any_reader_cast(
     source = tmp_path / "source.nii.gz"
     data = np.zeros((4, 5, 6), dtype=np.float64)
     data[1, 2, 3] = bad_value
-    write_volume(source, data, np.eye(4), dtype=np.float64)
+    nib.save(nib.Nifti1Image(data, np.eye(4)), source)  # write_volume rejects these values
     (tmp_path / "swinunetr.safetensors").write_bytes(b"placeholder")
     monkeypatch.setattr(medmlx, "load_network", _reject_weights)
     with pytest.raises(InvalidInputError, match=r"non-finite|float32 range"):
