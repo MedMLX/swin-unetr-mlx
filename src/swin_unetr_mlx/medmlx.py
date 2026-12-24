@@ -8,7 +8,9 @@ SimpleITK reads the source grid and shared Metal kernels resample it.
 
 from __future__ import annotations
 
+import math
 import time
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -24,7 +26,7 @@ if TYPE_CHECKING:
 
 import numpy as np
 from medmlx_core import request_tf32
-from medmlx_core.declarations import ModelDeclaration
+from medmlx_core.declarations import EstimateImage, ModelDeclaration, physical_extent_mm
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.files import input_file, output_targets, publish
 from medmlx_core.metal_resample import bundle_resample
@@ -53,6 +55,8 @@ MODEL: ModelDeclaration = {
         "images": {"image_path": {"modality": "CT", "contrast": "enhanced", "units": "HU"}},
     }],
     "run": "swin_unetr_mlx.medmlx:run",
+    "validate_arguments": "swin_unetr_mlx.medmlx:validate_arguments",
+    "estimate_peak_bytes": "swin_unetr_mlx.medmlx:estimate_peak_bytes",
     "cohort": "swin_unetr_mlx.medmlx:load_model",
     # Measured MLX peak for a 768x768x101 abdominal CT; larger inputs need more.
     "peak_memory_gb": 6.35,
@@ -67,6 +71,39 @@ MODEL: ModelDeclaration = {
 
 #: The mask's file name inside ``output_dir``.
 OUTPUT_NAME = "mask.nii.gz"
+
+
+def estimate_peak_bytes(
+    *, arguments: Mapping[str, object], images: Sequence[EstimateImage],
+    device: Mapping[str, object],
+) -> int | None:
+    """Project Swin's pre-crop grid and concurrent windows from the bundled settings."""
+    if len(images) != 1 or arguments.get("weights_path") is not None:
+        return None
+    extent = physical_extent_mm(images[0])
+    if extent is None:
+        return None
+    batch = arguments.get("sw_batch_size", CONFIG.sw_batch_size)
+    if type(batch) is not int or batch < 1:
+        return None
+    sizes = [
+        max(tile, math.ceil(n / mm))
+        for n, mm, tile in zip(extent, CONFIG.pixdim, CONFIG.roi_size, strict=True)
+    ]
+    # Keep the measured default peak as a floor. Dense reduction retains one
+    # denominator and all logit channels. Streaming retains the input and labels.
+    channels = 2 if arguments.get("streaming") else 2 + len(CONFIG.labels)
+    extra = max(0, math.prod(sizes) - 768 * 768 * 101)
+    peak = math.ceil(6_350_000_000 * max(1, batch / CONFIG.sw_batch_size))
+    return peak + 4 * channels * extra
+
+
+def validate_arguments(*, precision: str, sw_batch_size: object, **_: object) -> None:
+    """Check window batching and allowed arithmetic without changing the MLX process."""
+    if precision not in _PRECISIONS:
+        raise InvalidInputError(f"precision must be one of {', '.join(_PRECISIONS)}")
+    if type(sw_batch_size) is not int or sw_batch_size < 1:
+        raise InvalidInputError("sw_batch_size must be a positive integer")
 
 
 def run(
