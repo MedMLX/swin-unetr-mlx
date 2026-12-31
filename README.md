@@ -30,6 +30,9 @@ Segment 13 organs in abdominal CT scans with MONAI SwinUNETR.
 
 ## Install
 
+Use Python 3.13 or 3.14 on an Apple Silicon Mac with Metal. In a fresh project folder,
+create a virtual environment with [uv](https://docs.astral.sh/uv/getting-started/installation/).
+
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
@@ -134,9 +137,19 @@ logits = forward_patch(network, np.zeros((1, 1, 96, 96, 96), dtype=np.float32))
 
 Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `swin-unetr` from an MCP client. Weights download on first use.
 
+For the CLI and MCP server, install the `segment` group in an isolated tool
+environment. Skip the install if you already have `medmlx[all,mcp]`.
+
 ```sh
-uv tool install --python 3.13 "medmlx[all,mcp]"
+uv tool install --python 3.13 "medmlx[segment,mcp]>=0.17.0"
+medmlx doctor swin-unetr
 medmlx describe swin-unetr
+```
+
+Check `outputs/cli-abdomen/mask.nii.gz` against the input CT using the BTCV labels above.
+
+```sh
+medmlx run swin-unetr image_path=ct.nii.gz output_dir=outputs/cli-abdomen
 ```
 
 ## License
