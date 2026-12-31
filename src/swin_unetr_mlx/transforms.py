@@ -66,42 +66,17 @@ def spacing(
 ) -> tuple[Float32Array, Float64Array, Resampling]:
     """Resample the channel-first CT onto the bundle's MONAI spacing grid."""
     target, shape = core_transforms.spacing_grid(affine, data.shape[1:], pixdim)
-    return spatial_resample(data, affine, target, shape)
+    values, output_affine = bundle_resample(data, affine, target, shape, arithmetic="paired")
+    return values, output_affine, Resampling(to_affine_nd(3, affine), data.shape[1:])
 
 
-def spatial_resample(
-    data: Float32Array,
-    src_affine: Float64Array,
-    dst_affine: Float64Array,
-    spatial_size: Sequence[int],
-    *,
-    channel_argmax: bool = False,
-) -> tuple[Float32Array, Float64Array, Resampling]:
-    """``monai.transforms.spatial.functional.spatial_resample`` (bilinear, border, float64).
-
-    ``channel_argmax`` returns ``argmax`` of the resampled float32 values instead, as a
-    ``(1, *spatial_size)`` label map. Each output chunk is rounded to float32 and reduced
-    before the next, so the labels equal resampling then ``argmax`` without storing all
-    resampled channels.
-
-    Paired affine-grid terms and unfused binary64 corner sums preserve the bundle's
-    float32 winner at a rounding boundary.
-    """
-    values, affine = bundle_resample(
-        data, src_affine, dst_affine, spatial_size, arithmetic="paired", argmax=channel_argmax
-    )
-    return values, affine, Resampling(to_affine_nd(3, src_affine), data.shape[1:])
-
-
-def softmax(data: Float32Array, *, out: Float32Array | None = None) -> Float32Array:
+def softmax(data: Float32Array) -> Float32Array:
     """``Activations(softmax=True)`` over channels: ``exp(x - max) / sum`` in float32.
 
     Torch's vectorized exponential can differ from NumPy's by a float32 rounding unit.
-    The steps run in one float32 buffer, ``out`` when given (it may be ``data``), so
-    the only full-size allocation is that buffer.
     """
     peak = data.max(axis=0, keepdims=True)
-    shifted = np.subtract(data, peak, out=out, dtype=np.float32)
+    shifted = np.subtract(data, peak, dtype=np.float32)
     np.exp(shifted, out=shifted)
     total = shifted[0].copy()
     for channel in shifted[1:]:

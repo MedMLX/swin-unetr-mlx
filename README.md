@@ -71,7 +71,7 @@ with load_model() as model:
 | `sw_batch_size` | Windows per network call, 4 by default |
 | `streaming` | `False` by default; `True` blends into temporary memory-mapped files instead of holding the logits in memory |
 | `scratch_dir` | Parent folder for the streaming maps; the system temporary folder by default |
-| `precision` | `source-fp32` by default, full FP32. `tf32` uses M5 TF32 matmuls; `fast-fp16` uses FP16 convolutions and transformer matmuls with FP32 normalization, softmax and output logits |
+| `precision` | `source-fp32` by default. Eligible M5 convolutions split FP32 inputs into two FP16 parts and accumulate in FP32. `tf32` uses M5 TF32 matmuls; `fast-fp16` uses FP16 convolutions and transformer matmuls with FP32 normalization, softmax and output logits |
 
 ### Outputs
 

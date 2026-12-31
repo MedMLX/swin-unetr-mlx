@@ -12,7 +12,7 @@ logits and the written masks unchanged unless a section says otherwise.
 | [Column-gather resampler](#column-gather-resampler) | Postprocessing and writing 2.432 → 1.994 s (HCC_001) and 3.106 → 1.810 s (HCC_063) on the M1 Max | Bit-identical |
 | [Staged network evaluation](#staged-network-evaluation) | Peak MLX 8.24 → 6.35 GB on a 768×768×101 CT (M5 Max); runner call 23.7 → 24.8 s | Byte-identical masks |
 | [Plane-range gather](#restoring-from-cropped-window-logits) | HCC_001 postprocessing and writing 2.001 → 0.928 s, footprint 21.36 → 18.75 GiB (M1 Max) | Byte-identical masks |
-| [MLX cache cap](#paired-cap-sweep) | Not adopted: footprint falls 44.2% to 69.0% but the full run slows by 16.59% to 43.27% | Byte-identical masks |
+| [MLX cache cap](#paired-cap-sweep) | In the sweep, footprint fell 44.2% to 69.0% and full run time rose by 16.59% to 43.27% | Byte-identical masks |
 
 ## Measurement setup
 
@@ -110,9 +110,9 @@ gather, on the M1 Max setup above:
 
 ## MLX buffer cache
 
-The MLX buffer cache holds most of the process footprint. Capping it cuts the
-footprint by 44.2% to 69.0% and slows the full run by 16.59% to 43.27%, so the
-runtime keeps the cache uncapped.
+By default, `medmlx-core` limits MLX's free buffer cache to 512 MiB, 1 GiB or
+2 GiB based on system memory. Set `MEDMLX_MLX_CACHE_LIMIT_MB` to a size in MiB
+to override that limit or to `off` to leave the MLX setting unchanged.
 
 ### Uncapped memory attribution
 

@@ -244,7 +244,7 @@ def test_chunked_softmax_argmax_matches_full_channel_restoration(
     factors: tuple[int, int, int],
     data: st.DataObject,
 ) -> None:
-    """In-place softmax and chunked softmax+argmax postprocessing match full-channel resample."""
+    """Chunked softmax and argmax match full-channel probability restoration."""
     # Well-separated winning logits avoid Metal/CPU tie-break differences in the test oracle.
     logits = data.draw(
         hnp.arrays(
@@ -259,12 +259,8 @@ def test_chunked_softmax_argmax_matches_full_channel_restoration(
     for c in range(channels):
         logits[c] = np.where(winners == c, logits[c] + 8.0, logits[c])
 
-    out_of_place = transforms.softmax(logits)
-    in_place = logits.copy()
-    returned = transforms.softmax(in_place, out=in_place)
-    assert returned is in_place
-    np.testing.assert_array_equal(in_place, out_of_place, strict=True)
-    np.testing.assert_allclose(out_of_place.sum(axis=0), 1.0, rtol=1e-5, atol=1e-6)
+    probabilities = transforms.softmax(logits)
+    np.testing.assert_allclose(probabilities.sum(axis=0), 1.0, rtol=1e-5, atol=1e-6)
 
     target = np.diag([1.0, 1.0, 1.0, 1.0])
     source = target @ np.diag((*factors, 1.0))
@@ -276,7 +272,7 @@ def test_chunked_softmax_argmax_matches_full_channel_restoration(
     )
     chunked_labels = medmlx.postprocess(logits, inverse)
     full_probs, restored_affine = bundle_resample(
-        out_of_place, target, source, restored_shape, arithmetic="paired", argmax=False
+        probabilities, target, source, restored_shape, arithmetic="paired", argmax=False
     )
     ref_labels, _ = orient(
         full_probs.argmax(axis=0, keepdims=True).astype(np.float32),

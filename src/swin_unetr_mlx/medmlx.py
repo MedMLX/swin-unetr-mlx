@@ -12,6 +12,7 @@ import math
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -141,8 +142,8 @@ def run(
         streaming: Blend into temporary mapped logits instead of a resident volume.
         scratch_dir: Existing parent directory for streaming maps; system temporary
             storage is used when omitted. Maps are removed after restoration.
-        precision: Numerical precision mode: ``"source-fp32"`` (default, full FP32 +
-            exact split-FP16 NAX), ``"tf32"`` (M5 TF32 matmuls + NAX), or
+        precision: Numerical precision mode: ``"source-fp32"`` (default, FP32 with
+            split-FP16 NAX), ``"tf32"`` (M5 TF32 matmuls + NAX), or
             ``"fast-fp16"`` (FP16 NAX convolutions and transformer matmuls with FP32
             normalization, softmax, and output logits). MLX fixes TF32 for the process
             lifetime, so once a ``"tf32"`` run has happened, ``"source-fp32"`` and
@@ -173,14 +174,14 @@ def run(
     )
     if precision == "tf32":
         request_tf32(True)
+    ct = _read(image_file)
     weights = weights_file("swin-unetr", weights_path, "swinunetr.safetensors")
     started = time.perf_counter()
-    data, reader_affine = _read(image_file)
     network = load_network(weights, precision=precision)
     return _segment(
-        network, data, reader_affine, mask_path, sw_batch_size=sw_batch_size,
+        network, ct, mask_path, sw_batch_size=sw_batch_size,
         streaming=streaming, scratch=scratch, precision=precision,
-        revision=weights_revision(weights.parent), started=started,
+        revision=weights_revision(weights.parent), weight_seconds=time.perf_counter() - started,
     )
 
 
@@ -231,13 +232,11 @@ class SwinUNETRModel(LoadedModel["SwinUNETR"]):
         image_file, mask_path, scratch = _targets(
             image_path, output_dir, overwrite, sw_batch_size, streaming, scratch_dir
         )
-        started = time.perf_counter()
         try:
-            data, reader_affine = _read(image_file)
             return _segment(
-                network, data, reader_affine, mask_path, sw_batch_size=sw_batch_size,
+                network, _read(image_file), mask_path, sw_batch_size=sw_batch_size,
                 streaming=streaming, scratch=scratch, precision=self._precision,
-                revision=self._revision, started=started,
+                revision=self._revision, weight_seconds=0.0,
             )
         finally:
             # Return this case's freed buffers so the next case starts from the
@@ -281,8 +280,18 @@ def _targets(
     return image_file, mask_path, scratch
 
 
-def _read(image_file: Path) -> tuple[Float32Array, Float64Array]:
-    """Read the CT and return its data and ITK affine after the reader agreement checks."""
+@dataclass(frozen=True, slots=True)
+class _PreparedCT:
+    image: Float32Array
+    inverse: Inverse
+    shape: tuple[int, ...]
+    read_seconds: float
+    preprocess_seconds: float
+
+
+def _read(image_file: Path) -> _PreparedCT:
+    """Validate and preprocess the CT so its source voxels can be freed before inference."""
+    started = time.perf_counter()
     volume = read_volume(image_file)
     data = volume.data
     shape = (int(data.shape[0]), int(data.shape[1]), int(data.shape[2]))
@@ -295,13 +304,14 @@ def _read(image_file: Path) -> tuple[Float32Array, Float64Array]:
             f"image_path reads as {reader_shape} through ITK but {shape} through nibabel"
         )
     _validate_geometry(reader_affine, volume.affine, "image_path")
-    return data, reader_affine
+    loaded = time.perf_counter()
+    image, inverse = preprocess(data, reader_affine)
+    return _PreparedCT(image, inverse, shape, loaded - started, time.perf_counter() - loaded)
 
 
 def _segment(
     network: SwinUNETR,
-    data: Float32Array,
-    reader_affine: Float64Array,
+    ct: _PreparedCT,
     mask_path: Path,
     *,
     sw_batch_size: int,
@@ -309,12 +319,9 @@ def _segment(
     scratch: Path | None,
     precision: str,
     revision: str | None,
-    started: float,
+    weight_seconds: float,
 ) -> RunResult:
-    """Run the sliding window over one read CT, then write and describe its mask."""
-    shape = (int(data.shape[0]), int(data.shape[1]), int(data.shape[2]))
-    loaded = time.perf_counter()
-    image, inverse = preprocess(data, reader_affine)
+    """Run the sliding window over one preprocessed CT and write its mask."""
     prepared = time.perf_counter()
     if streaming:
         from medmlx_core.volume_workspace import VolumeWorkspace
@@ -324,10 +331,10 @@ def _segment(
         context = nullcontext(None)
     with context as workspace:
         logits, runtime = _predict(
-            network, image, sw_batch_size=sw_batch_size, workspace=workspace,
+            network, ct.image, sw_batch_size=sw_batch_size, workspace=workspace,
         )
         predicted = time.perf_counter()
-        mask = postprocess(logits[0], inverse)
+        mask = postprocess(logits[0], ct.inverse)
         del logits
     labels_present = [
         int(label)
@@ -337,7 +344,7 @@ def _segment(
     ]
     publish({
         mask_path: lambda partial: write_volume(
-            partial, mask, reader_affine, dtype=np.dtype(CONFIG.output_dtype).type
+            partial, mask, ct.inverse[0], dtype=np.dtype(CONFIG.output_dtype).type
         )
     })
     finished = time.perf_counter()
@@ -356,8 +363,8 @@ def _segment(
             "bundle": BUNDLE,
             "labels": {str(value): name for value, name in LABELS.items()},
             "labels_present": labels_present,
-            "input_shape": list(shape),
-            "network_input_shape": list(image.shape[2:]),
+            "input_shape": list(ct.shape),
+            "network_input_shape": list(ct.image.shape[2:]),
             "network_spacing_mm": list(CONFIG.pixdim),
             "output_dtype": CONFIG.output_dtype,
             "sliding_window": {
@@ -370,8 +377,8 @@ def _segment(
             "mlx_device": runtime["device"],
             "peak_mlx_bytes": runtime["peak_bytes"],
             "seconds": {
-                "load_inputs_and_weights": round(loaded - started, 4),
-                "preprocess": round(prepared - loaded, 4),
+                "load_inputs_and_weights": round(ct.read_seconds + weight_seconds, 4),
+                "preprocess": round(ct.preprocess_seconds, 4),
                 "inference": round(predicted - prepared, 4),
                 "postprocess_and_write": round(finished - predicted, 4),
             },

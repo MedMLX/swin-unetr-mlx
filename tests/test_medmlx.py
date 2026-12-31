@@ -5,6 +5,7 @@ The parity fixture records pinned upstream MONAI 1.4 transforms on HCC-TACE CT.
 
 from __future__ import annotations
 
+import weakref
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
@@ -16,7 +17,7 @@ import pytest
 from fixture_contracts import RunnerMetadata
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError
 from medmlx_core.outputs import validate_outputs
-from medmlx_core.volumes import read_volume, save_nifti, write_like
+from medmlx_core.volumes import Volume, read_volume, save_nifti, write_like
 from reference_data import recording, seeded_native_weights
 
 from swin_unetr_mlx import medmlx, transforms
@@ -240,10 +241,42 @@ def test_runner_rejects_invalid_source_values_before_any_reader_cast(
     data[1, 2, 3] = bad_value
     # write_volume refuses the values this input has to contain.
     save_nifti(nib.Nifti1Image(data, np.eye(4)), source)
-    (tmp_path / "swinunetr.safetensors").write_bytes(b"placeholder")
-    monkeypatch.setattr(medmlx, "load_network", _reject_weights)
+
+    def no_download(model_id: str) -> Path:
+        raise AssertionError(f"downloaded {model_id}")
+
+    monkeypatch.setattr(core_weights, "weights_dir", no_download)
     with pytest.raises(InvalidInputError, match=r"non-finite|float32 range"):
-        run(image_path=str(source), weights_path=str(tmp_path), output_dir=str(tmp_path / "out"))
+        run(image_path=source, output_dir=tmp_path / "out")
+
+
+def test_source_ct_released_before_prediction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the preprocessed input and geometry should survive into inference."""
+    refs: list[weakref.ReferenceType[object]] = []
+
+    def tracked_read(path: Path) -> Volume[np.float32]:
+        volume = read_volume(path)
+        refs.append(weakref.ref(volume.data))
+        return volume
+
+    class PredictionStarted(Exception):
+        pass
+
+    def check_release(*args: object, **kwargs: object) -> None:
+        assert refs and all(ref() is None for ref in refs)
+        raise PredictionStarted
+
+    def load_stub(*args: object, **kwargs: object) -> object:
+        return object()
+
+    monkeypatch.setattr(medmlx, "read_volume", tracked_read)
+    monkeypatch.setattr(medmlx, "load_network", load_stub)
+    monkeypatch.setattr(medmlx, "_predict", check_release)
+    (tmp_path / "swinunetr.safetensors").touch()
+    with pytest.raises(PredictionStarted):
+        run(image_path=_image(tmp_path, "axis"), weights_path=tmp_path, output_dir=tmp_path)
 
 
 def test_run_rejects_invalid_precision_and_cli_exposes_option(

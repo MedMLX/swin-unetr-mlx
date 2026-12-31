@@ -18,7 +18,7 @@ from hypothesis.extra import numpy as hnp
 from medmlx_core import nax_conv
 
 from swin_unetr_mlx._arrays import Float32Array, Int32Array
-from swin_unetr_mlx._attention import window_attention, window_softmax
+from swin_unetr_mlx._attention import window_attention
 from swin_unetr_mlx.network import Precision, SwinUNETR
 
 
@@ -28,32 +28,6 @@ def test_compiled_gelu_releases_network_weights(mx: MlxRuntime) -> None:
     weight = weakref.ref(model.w["weight"])
     del model
     assert weight() is None
-
-
-@pytest.mark.parametrize("heads", [3, 6, 12])
-@pytest.mark.parametrize("shifted", [False, True])
-def test_full_window_probabilities_match_dense_fp32(
-    mx: MlxRuntime, heads: int, shifted: bool
-) -> None:
-    """Match every probability, including the last partial SIMD group and finite penalties."""
-    rng = np.random.default_rng(233)
-    ids = rng.integers(0, 27, (2, 343), dtype=np.uint8)
-    ids[:, 0], ids[:, -1] = 0, 1
-    regions = mx.array(ids) if shifted else None
-    values = rng.standard_normal((2, heads, 343, 343), dtype=np.float32)
-    # A large score can overcome a finite penalty, including in the last lane.
-    values[:, :, 0, -1] += 103
-    scores = mx.array(values)
-    bias = mx.array(rng.standard_normal((1, heads, 343, 343), dtype=np.float32))
-    dense = scores + bias
-    if shifted:
-        penalty = np.where(ids[:, :, None] == ids[:, None, :], np.float32(0), np.float32(-100))
-        dense = dense + mx.array(penalty)[:, None]
-    expected = mx.softmax(dense, axis=-1)
-    actual = window_softmax(scores, bias, regions, mx=mx)
-    np.testing.assert_array_equal(
-        np.asarray(actual).view(np.uint32), np.asarray(expected).view(np.uint32)
-    )
 
 
 @pytest.mark.parametrize("heads", [3, 6, 12, 24])
@@ -148,6 +122,15 @@ def test_chunked_attention_matches_unchunked_reference(
     mask_mx = mx.array(mask_np) if mask_np is not None else None
 
     actual = net.attention(mx.array(x_np), "attn", heads, mask_mx)
+    if shifted:
+        # Compact region IDs must give the same finite penalty as the dense mask.
+        ids = rng.integers(0, 27, size=(nw, tokens), dtype=np.uint8)
+        dense = np.where(ids[:, :, None] == ids[:, None, :], np.float32(0), np.float32(-100))
+        compact = net.attention(mx.array(x_np), "attn", heads, None, regions=mx.array(ids))
+        masked = net.attention(mx.array(x_np), "attn", heads, mx.array(dense))
+        np.testing.assert_array_equal(
+            np.asarray(compact).view(np.uint32), np.asarray(masked).view(np.uint32)
+        )
     mx.eval(actual)
     expected = _reference_attention(np_weights, index_table, x_np, heads, mask_np)
     np.testing.assert_allclose(np.asarray(actual, dtype=np.float32), expected, atol=1e-5, rtol=1e-5)

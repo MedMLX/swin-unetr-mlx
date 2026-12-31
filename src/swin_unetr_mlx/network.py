@@ -31,7 +31,7 @@ from medmlx_core.nax_conv import (
 from medmlx_core.runtime import tf32_active
 from medmlx_core.small_channel_conv import small_channel_conv3d
 
-from swin_unetr_mlx._attention import window_attention, window_softmax
+from swin_unetr_mlx._attention import window_attention
 
 type MergingProfile = Literal["monai-1.4", "monai-1.6"]
 type Precision = Literal["source-fp32", "tf32", "fast-fp16"]
@@ -76,7 +76,7 @@ class SwinUNETR(ChannelLastGraph):
     ``(B, D, H, W, C)``, MLX's native convolution layout. ``weights`` maps converted
     checkpoint tensor names to MLX arrays. ``merging_profile`` selects the
     patch-merging phase order of the MONAI release being matched (see ``merge``).
-    ``precision`` selects ``"source-fp32"`` (default, full FP32 + exact split-FP16 NAX
+    ``precision`` selects ``"source-fp32"`` (default, FP32 with split-FP16 NAX
     convolutions), ``"tf32"`` (M5 TF32 matmuls, SDPA attention, + NAX convolutions),
     or ``"fast-fp16"`` (FP16 NAX 3x3x3 convolutions, linear projections, deconv3d, and
     SDPA attention with FP32 normalization, softmax, patch embedding, and output logits).
@@ -455,14 +455,14 @@ class SwinUNETR(ChannelLastGraph):
                     last = min(first + windows_per_group, nw)
                     chunk = slice(image + first, image + last)
                     score = q[chunk] @ mx.swapaxes(k[chunk], -2, -1)
-                    if n == 343 and mask is None:
-                        ids = None if regions is None else regions[first:last]
-                        probabilities = window_softmax(score, bias, ids, mx=mx)
-                    else:
-                        score = score + bias
-                        if mask is not None:
-                            score = score + mask[first:last, None]
-                        probabilities = mx.softmax(score, axis=-1)
+                    score = score + bias
+                    if regions is not None:
+                        ids = regions[first:last]
+                        same = ids[:, :, None] == ids[:, None, :]
+                        score = score + mx.where(same, 0.0, -100.0)[:, None]
+                    elif mask is not None:
+                        score = score + mask[first:last, None]
+                    probabilities = mx.softmax(score, axis=-1)
                     part = probabilities @ v[chunk]
                     mx.async_eval(part)
                     if parts:
