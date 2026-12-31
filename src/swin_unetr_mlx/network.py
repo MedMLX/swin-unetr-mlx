@@ -25,9 +25,8 @@ from medmlx_core.instance_norm import (
 from medmlx_core.nax_conv import (
     PackActivation,
     PackedWeightCache,
-    nax_available,
-    nax_conv3d,
-    nax_conv3d_beneficial,
+    nax_conv3d_suitable,
+    try_nax_conv3d,
 )
 from medmlx_core.runtime import tf32_active
 from medmlx_core.small_channel_conv import small_channel_conv3d
@@ -128,7 +127,6 @@ class SwinUNETR(ChannelLastGraph):
         self._nax_cache = PackedWeightCache()
         self._small_channel_weights: dict[str, Array] = {}
         self._fp16_weights: dict[str, Array] = {}
-        self._zero_biases: dict[tuple[int, object], Array] = {}
         self._gelu = _compiled_gelu(mx, precision == "fast-fp16")
 
     def instance_norm(self, x: Array) -> Array:
@@ -157,37 +155,6 @@ class SwinUNETR(ChannelLastGraph):
             self._conv_weights[cache_key] = cached
         return cached
 
-    def _bias_for(self, name: str, out_channels: int, dtype: object) -> Array:
-        bias_key = f"{name}.bias"
-        if bias_key in self.w:
-            return self._weight_for(bias_key, dtype)
-        cache_key = (out_channels, dtype)
-        cached = self._zero_biases.get(cache_key)
-        if cached is None:
-            mx_dtype = self.mx.float16 if dtype == self.mx.float16 else self.mx.float32
-            cached = self.mx.zeros((out_channels,), dtype=mx_dtype)
-            self._zero_biases[cache_key] = cached
-        return cached
-
-    def _nax_spec(self, x: Array, name: str) -> tuple[int, int] | None:
-        mx = self.mx
-        weight = self.w[f"{name}.weight"]
-        if (
-            weight.ndim != 5
-            or tuple(int(s) for s in weight.shape[2:]) != (3, 3, 3)
-            or not nax_available(mx)
-        ):
-            return None
-        in_channels = int(weight.shape[1])
-        out_channels = int(weight.shape[0])
-        if x.dtype == mx.float32 and in_channels == 1:
-            return None
-        spatial = (int(x.shape[1]), int(x.shape[2]), int(x.shape[3]))
-        dtype_bits = 16 if x.dtype == mx.float16 else 32
-        if nax_conv3d_beneficial(spatial, in_channels, out_channels, dtype_bits=dtype_bits):
-            return in_channels, out_channels
-        return None
-
     def conv(
         self,
         x: Array,
@@ -208,6 +175,8 @@ class SwinUNETR(ChannelLastGraph):
         """
         mx = self.mx
         weight = self.w[f"{name}.weight"]
+        bias_key = f"{name}.bias"
+        bias = self._weight_for(bias_key, x.dtype) if bias_key in self.w else None
         is_3x3x3 = (
             weight.ndim == 5
             and padding == 1
@@ -216,30 +185,18 @@ class SwinUNETR(ChannelLastGraph):
             and tuple(int(s) for s in weight.shape[2:]) == (3, 3, 3)
         )
         if is_3x3x3:
-            in_channels = int(weight.shape[1])
-            out_channels = int(weight.shape[0])
-            if x.dtype == mx.float32 and in_channels == 1:
+            if x.dtype == mx.float32 and int(weight.shape[1]) == 1:
                 w_ndhwc = self._small_channel_weights.get(name)
                 if w_ndhwc is None:
                     w_ndhwc = mx.contiguous(mx.transpose(weight, (0, 2, 3, 4, 1)))
                     self._small_channel_weights[name] = w_ndhwc
-                return small_channel_conv3d(
-                    x, w_ndhwc, self.w.get(f"{name}.bias"), layout="ndhwc", mx=mx
-                )
-            if self._nax_spec(x, name) is not None:
-                w_in = self._weight_for(f"{name}.weight", x.dtype)
-                packed = self._nax_cache.get(w_in, layout="ncdhw", mx=mx)
-                bias = self._bias_for(name, out_channels, x.dtype)
-                return nax_conv3d(
-                    x,
-                    packed,
-                    bias,
-                    layout="ndhwc",
-                    affine=affine,
-                    activation=activation,
-                    leaky_slope=leaky_slope,
-                    mx=mx,
-                )
+                return small_channel_conv3d(x, w_ndhwc, bias, layout="ndhwc", mx=mx)
+            out = try_nax_conv3d(
+                x, weight, bias, cache=self._nax_cache, layout="ndhwc", weight_layout="ncdhw",
+                affine=affine, activation=activation, leaky_slope=leaky_slope, mx=mx,
+            )
+            if out is not None:
+                return out
 
         depth = int(x.shape[1])
         if (
@@ -253,10 +210,7 @@ class SwinUNETR(ChannelLastGraph):
             w_mlx = self._conv_weight(name, x.dtype)
             operation = mx.conv3d if w_mlx.ndim == 5 else mx.conv2d
             y = operation(x, w_mlx, stride=stride, padding=padding, groups=groups)
-            bias_key = f"{name}.bias"
-            if bias_key in self.w:
-                y = y + self._weight_for(bias_key, x.dtype)
-            return y
+            return y if bias is None else y + bias
 
         w_ndhwc = self._conv_weight(name, x.dtype)
         y = mx.zeros((*x.shape[:4], int(w_ndhwc.shape[0])), dtype=x.dtype)
@@ -267,8 +221,7 @@ class SwinUNETR(ChannelLastGraph):
             if any(halo):
                 part = mx.pad(part, [(0, 0), halo, (0, 0), (0, 0), (0, 0)])
             y[:, start:stop] = mx.conv3d(part, w_ndhwc, padding=(0, 1, 1))
-        bias_key = f"{name}.bias"
-        return y if bias_key not in self.w else y + self._weight_for(bias_key, x.dtype)
+        return y if bias is None else y + bias
 
     def linear(self, x: Array, name: str) -> Array:
         """Apply a Torch ``Linear`` over the last axis, matching ``x``'s dtype."""
@@ -297,7 +250,10 @@ class SwinUNETR(ChannelLastGraph):
         c1_in = c1.astype(mx.float16) if (is_fp16 and c1.dtype != mx.float16) else c1
         if (
             instance_norm_ndhwc_eligible(c1)
-            and self._nax_spec(c1_in, f"{name}.conv2.conv") is not None
+            and nax_conv3d_suitable(
+                c1_in, self.w[f"{name}.conv2.conv.weight"],
+                layout="ndhwc", weight_layout="ncdhw", mx=mx,
+            )
         ):
             aff1 = instance_norm_affine_ndhwc(c1, eps=1e-5, mx=mx)
             if staged:

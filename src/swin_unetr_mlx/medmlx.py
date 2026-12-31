@@ -29,8 +29,10 @@ from medmlx_core import request_tf32
 from medmlx_core.declarations import EstimateImage, ModelDeclaration, physical_extent_mm
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.files import input_file, output_targets, publish
+from medmlx_core.loaded_model import LoadedModel
 from medmlx_core.metal_resample import bundle_resample
 from medmlx_core.outputs import artifact
+from medmlx_core.precision_tiers import parse_precision
 from medmlx_core.runtime import import_mlx
 from medmlx_core.transforms import axis_codes, orient, scale_intensity_range
 from medmlx_core.volumes import read_volume, write_volume
@@ -100,8 +102,7 @@ def estimate_peak_bytes(
 
 def validate_arguments(*, precision: str, sw_batch_size: object, **_: object) -> None:
     """Check window batching and allowed arithmetic without changing the MLX process."""
-    if precision not in _PRECISIONS:
-        raise InvalidInputError(f"precision must be one of {', '.join(_PRECISIONS)}")
+    parse_precision(precision, _PRECISIONS)
     if type(sw_batch_size) is not int or sw_batch_size < 1:
         raise InvalidInputError("sw_batch_size must be a positive integer")
 
@@ -166,8 +167,7 @@ def run(
             labels outside 0-13.
         MissingDependencyError: The host is unsupported or the MLX Metal GPU is unavailable.
     """
-    if precision not in _PRECISIONS:
-        raise InvalidInputError(f"precision must be one of {', '.join(_PRECISIONS)}")
+    parse_precision(precision, _PRECISIONS)
     image_file, mask_path, scratch = _targets(
         image_path, output_dir, overwrite, sw_batch_size, streaming, scratch_dir
     )
@@ -184,7 +184,7 @@ def run(
     )
 
 
-class SwinUNETRModel:
+class SwinUNETRModel(LoadedModel["SwinUNETR"]):
     """One loaded SwinUNETR reused for serial CT volumes until :meth:`close`.
 
     Weight admission and network construction happen once, for one ``precision``;
@@ -194,6 +194,8 @@ class SwinUNETRModel:
     loading, and each call's ``load_inputs_and_weights`` covers reading the CT only.
     """
 
+    label = "SwinUNETR model"
+
     def __init__(
         self,
         *,
@@ -201,15 +203,14 @@ class SwinUNETRModel:
         precision: Literal["source-fp32", "tf32", "fast-fp16"] = "source-fp32",
     ) -> None:
         """Admit and load the checkpoint, raising like :func:`run`."""
-        if precision not in _PRECISIONS:
-            raise InvalidInputError(f"precision must be one of {', '.join(_PRECISIONS)}")
+        parse_precision(precision, _PRECISIONS)
         if precision == "tf32":
             request_tf32(True)
-        self._mx = import_mlx()
+        mx = import_mlx()
         weights = weights_file("swin-unetr", weights_path, "swinunetr.safetensors")
         self._precision: Literal["source-fp32", "tf32", "fast-fp16"] = precision
         self._revision = weights_revision(weights.parent)
-        self._network: SwinUNETR | None = load_network(weights, precision=precision)
+        super().__init__(load_network(weights, precision=precision), mx)
 
     def run(
         self,
@@ -226,9 +227,7 @@ class SwinUNETRModel:
         Raises:
             RuntimeError: The model is closed.
         """
-        network = self._network
-        if network is None:
-            raise RuntimeError("SwinUNETR model is closed")
+        network = self.network
         image_file, mask_path, scratch = _targets(
             image_path, output_dir, overwrite, sw_batch_size, streaming, scratch_dir
         )
@@ -244,19 +243,6 @@ class SwinUNETRModel:
             # Return this case's freed buffers so the next case starts from the
             # resident weights alone, as a one-shot run in a new process would.
             self._mx.clear_cache()
-
-    def close(self) -> None:
-        """Release the network; later :meth:`run` calls raise ``RuntimeError``."""
-        self._network = None
-        self._mx.clear_cache()
-
-    def __enter__(self) -> SwinUNETRModel:
-        """Return this model for a ``with`` block that closes it on exit."""
-        return self
-
-    def __exit__(self, *args: object) -> None:
-        """Close the model."""
-        self.close()
 
 
 def load_model(
