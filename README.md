@@ -119,9 +119,12 @@ network = load_network(Path("swinunetr.safetensors"))
 logits = forward_patch(network, np.zeros((1, 1, 96, 96, 96), dtype=np.float32))
 ```
 
-- `forward_patch` takes finite float32 Bx1x96x96x96 windows and returns raw
-  Bx14x96x96x96 logits, without file IO, intensity scaling, resampling, softmax or
-  stitching. `SwinUNETR(weights, mx=mx)` runs on MLX arrays directly.
+- `forward_patch(network, values)` takes finite float32 `(B, 1, 96, 96, 96)`
+  windows and returns raw `(B, 14, 96, 96, 96)` logits. To prepare windows as
+  `run` does, reorient the CT to RAS, resample to 1.5 × 1.5 × 2 mm, clip to
+  −175 through 250 HU and scale to `[0, 1]`. The caller handles stitching,
+  softmax and restoration to the source grid.
+- `SwinUNETR(weights, mx=mx)` runs on MLX arrays directly.
 - Both default to `merging_profile="monai-1.4"`, the released bundle's repeated
   patch-merging phases; pass `merging_profile="monai-1.6"` to compare with MONAI 1.6.
 - `load_network` checks names, shapes, dtypes, finite values and position-index ranges,
