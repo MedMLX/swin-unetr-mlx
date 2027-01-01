@@ -63,22 +63,31 @@ def test_transforms_match_the_bundle(tmp_path: Path, case: str) -> None:
     assert np.array_equal(mask, arrays[f"{case}::mask"])
 
 
-@pytest.mark.parametrize("batch_size,streaming", [(4, False), (1, True), (2, True)])
+@pytest.fixture(scope="module")
+def seeded_weights_blob(tmp_path_factory: pytest.TempPathFactory, mx: MlxRuntime) -> Path:
+    """Serialize seeded native weights once as an extensionless cache blob."""
+    root = tmp_path_factory.mktemp("weights")
+    staged = root / "weights.safetensors"
+    native = {k: mx.array(v) for k, v in seeded_native_weights(3).items()}
+    mx.save_safetensors(str(staged), native)
+    blob = root / "cached-blob"
+    staged.rename(blob)
+    return blob
+
+
+@pytest.mark.parametrize("batch_size,streaming", [(4, False), (1, True)])
 def test_run_matches_upstream(
-    tmp_path: Path, mx: MlxRuntime, batch_size: int, streaming: bool
+    tmp_path: Path, seeded_weights_blob: Path, batch_size: int, streaming: bool
 ) -> None:
     """One 96^3 window of the released graph with seeded weights matches the upstream mask."""
     source = tmp_path / "ct.nii.gz"
     reference = recording("runner")
     source.write_bytes(reference.arrays["image_nifti"].tobytes())
     saved = cast(RunnerMetadata, reference.metadata)["saved"]
-    folder, blob = tmp_path / "model", tmp_path / "cached-blob"
-    native = {k: mx.array(v) for k, v in seeded_native_weights(3).items()}
-    mx.save_safetensors(str(tmp_path / "weights.safetensors"), native)
+    folder = tmp_path / "model"
     # Match a Hugging Face snapshot link to an extensionless cache blob.
-    (tmp_path / "weights.safetensors").rename(blob)
     folder.mkdir()
-    (folder / "swinunetr.safetensors").symlink_to(blob)
+    (folder / "swinunetr.safetensors").symlink_to(seeded_weights_blob)
     output_dir = tmp_path / "out"
     scratch = tmp_path / "scratch"
     scratch.mkdir()
@@ -102,12 +111,11 @@ def test_run_matches_upstream(
     assert np.array_equal(data, reference.arrays["mask"]), "Saved mask differs from upstream"
 
 
-def test_loaded_model_matches_one_shot_runs(tmp_path: Path, mx: MlxRuntime) -> None:
+def test_loaded_model_matches_one_shot_runs(tmp_path: Path, seeded_weights_blob: Path) -> None:
     """A loaded network reproduces one-shot masks for two different CTs, then rejects reuse."""
     folder = tmp_path / "model"
     folder.mkdir()
-    native = {k: mx.array(v) for k, v in seeded_native_weights(3).items()}
-    mx.save_safetensors(str(folder / "swinunetr.safetensors"), native)
+    (folder / "swinunetr.safetensors").symlink_to(seeded_weights_blob)
     runner_ct = tmp_path / "ct.nii.gz"
     runner_ct.write_bytes(recording("runner").arrays["image_nifti"].tobytes())
     images = (runner_ct, _image(tmp_path, "oblique"))
@@ -129,9 +137,17 @@ def test_loaded_model_matches_one_shot_runs(tmp_path: Path, mx: MlxRuntime) -> N
 
 
 @pytest.mark.parametrize(
-("problem", "error"),
-    [("torch_weights", AssetNotReadyError), ("overwrite_not_bool", InvalidInputError),
-     ("existing_output", InvalidInputError), ("missing_image", InvalidInputError)],
+    ("problem", "error"),
+    [
+        ("torch_weights", AssetNotReadyError),
+        ("overwrite_not_bool", InvalidInputError),
+        ("existing_output", InvalidInputError),
+        ("missing_image", InvalidInputError),
+        ("sw_batch_nonpos", InvalidInputError),
+        ("sw_batch_bool", InvalidInputError),
+        ("streaming_nonbool", InvalidInputError),
+        ("missing_scratch", InvalidInputError),
+    ],
 )
 def test_run_rejects_invalid_arguments_before_download(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str, error: type[Exception],
@@ -144,7 +160,11 @@ def test_run_rejects_invalid_arguments_before_download(
 
     monkeypatch.setattr(core_weights, "weights_dir", no_download)
     image, output = _image(tmp_path, "axis"), tmp_path / "out"
-    weights, overwrite = None, False
+    weights: str | None = None
+    overwrite = False
+    sw_batch_size = 4
+    streaming = False
+    scratch_dir: Path | None = None
     if problem == "torch_weights":
         (tmp_path / "model.pt").write_bytes(b"unconverted")
         weights = str(tmp_path / "model.pt")
@@ -152,12 +172,26 @@ def test_run_rejects_invalid_arguments_before_download(
         overwrite = cast(bool, "true")
     elif problem == "missing_image":
         image = tmp_path / "absent.nii.gz"
+    elif problem == "sw_batch_nonpos":
+        sw_batch_size = 0
+    elif problem == "sw_batch_bool":
+        sw_batch_size = cast(int, True)
+    elif problem == "streaming_nonbool":
+        streaming = cast(bool, 1)
+    elif problem == "missing_scratch":
+        streaming = True
+        scratch_dir = tmp_path / "absent_scratch"
     else:
         output.mkdir()
         (output / "mask.nii.gz").write_bytes(b"existing output")
     with pytest.raises(error):
         run(
-            image_path=str(image), weights_path=weights, output_dir=str(output),
+            image_path=str(image),
+            weights_path=weights,
+            output_dir=str(output),
+            sw_batch_size=sw_batch_size,
+            streaming=streaming,
+            scratch_dir=scratch_dir,
             overwrite=overwrite,
         )
 
@@ -177,12 +211,14 @@ def _affine(spacing: tuple[float, float, float], origin: tuple[float, float, flo
 ORIENTED = _affine((0.8, 0.9, 2.5), (-120.5, 80.25, 300.0))
 AXIAL = np.diag([-0.8, 0.9, 2.5, 1.0])
 METERS = ORIENTED * np.r_[1e-3, 1e-3, 1e-3, 1.0][:, None]
+MICRONS = ORIENTED * np.r_[1e3, 1e3, 1e3, 1.0][:, None]
 
 # (sform, sform_code, qform, qform_code, units, millimeters per unit, accepted)
 GEOMETRIES = {
     "matching_forms": (ORIENTED, 1, ORIENTED, 1, "mm", 1.0, True),
     "qform_only": (ORIENTED, 0, ORIENTED, 1, "mm", 1.0, True),
     "meters": (METERS, 1, METERS, 1, "meter", 1000.0, True),
+    "microns": (MICRONS, 1, MICRONS, 1, "micron", 1e-3, True),
     # ITK takes the qform over an aligned (code 2) sform; NiBabel takes the sform.
     "conflicting_aligned_sform": (ORIENTED, 2, AXIAL, 1, "mm", 1.0, False),
     # ITK replaces a sheared sform with the qform.

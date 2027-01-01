@@ -16,16 +16,27 @@ import pytest
 from fixture_contracts import NetworkMetadata
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.nax_conv import nax_available
+from numpy.typing import NDArray
 from real_inputs import network_input
 from reference_data import ReferenceRecording, recording, seeded_native_weights
 
 from swin_unetr_mlx import forward_patch, load_network
-from swin_unetr_mlx._arrays import Float32Array, Int32Array, UInt8Array
+from swin_unetr_mlx._arrays import Float32Array
+
+
+@pytest.fixture(scope="module")
+def seeded_weights_file(tmp_path_factory: pytest.TempPathFactory, mx: MlxRuntime) -> Path:
+    """Serialize seeded native weights once for all network reference tests."""
+    meta = cast(NetworkMetadata, recording("network").metadata)
+    weights = seeded_native_weights(meta["weights_seed"])
+    path = tmp_path_factory.mktemp("weights") / "network.safetensors"
+    mx.save_safetensors(str(path), {key: mx.array(value) for key, value in weights.items()})
+    return path
 
 
 def _assert_network_reference(actual: Float32Array, reference: ReferenceRecording) -> None:
     """Compare recorded logits and label decisions within source-derived error bounds."""
-    expected = cast(UInt8Array, reference.arrays["argmax"])
+    expected = cast(NDArray[np.uint8], reference.arrays["argmax"])
     assert actual.shape == (expected.shape[0], 14, *expected.shape[1:])
     assert actual.dtype == np.float32 and np.isfinite(actual).all()
     # Across the real CT crop, the maximum absolute source/Metal error was 2.921e-6.
@@ -39,7 +50,7 @@ def _assert_network_reference(actual: Float32Array, reference: ReferenceRecordin
         atol=tolerance["atol"],
         rtol=tolerance["rtol"],
     )
-    indices = cast(Int32Array, reference.arrays["ambiguous_indices"])
+    indices = cast(NDArray[np.int32], reference.arrays["ambiguous_indices"])
     scores = np.moveaxis(actual, 1, -1).reshape(-1, actual.shape[1])
     # Argmax can change within this bound when the winner's lower error bound
     # overlaps another class's upper bound. Check all 14 logits at those voxels.
@@ -58,55 +69,35 @@ def _assert_network_reference(actual: Float32Array, reference: ReferenceRecordin
     )
 
 
-def test_seeded_network_matches_upstream(tmp_path: Path, mx: MlxRuntime) -> None:
+def test_seeded_network_matches_upstream(seeded_weights_file: Path) -> None:
     """Compare seeded native network outputs with the pinned source recording."""
     reference = recording("network")
-    meta = cast(NetworkMetadata, reference.metadata)
-    weights = seeded_native_weights(meta["weights_seed"])
-    path = tmp_path / "network.safetensors"
-    mx.save_safetensors(
-        str(path), {key: mx.array(value) for key, value in weights.items()}
-    )
-    network = load_network(path)
+    network = load_network(seeded_weights_file)
     values = network_input()
     _assert_network_reference(forward_patch(network, values), reference)
 
 
-def test_fast_fp16_matches_source_fp32(tmp_path: Path, mx: MlxRuntime) -> None:
+def test_fast_fp16_matches_source_fp32(seeded_weights_file: Path) -> None:
     """Verify fast-fp16 returns finite float32 logits close to source-fp32."""
-    reference = recording("network")
-    meta = cast(NetworkMetadata, reference.metadata)
-    weights = seeded_native_weights(meta["weights_seed"])
-    path = tmp_path / "network.safetensors"
-    mx.save_safetensors(
-        str(path), {key: mx.array(value) for key, value in weights.items()}
-    )
     values = network_input()
-    fp32 = forward_patch(load_network(path, precision="source-fp32"), values)
-    fp16 = forward_patch(load_network(path, precision="fast-fp16"), values)
+    fp32 = forward_patch(load_network(seeded_weights_file, precision="source-fp32"), values)
+    fp16 = forward_patch(load_network(seeded_weights_file, precision="fast-fp16"), values)
     assert fp16.dtype == np.float32 and np.isfinite(fp16).all()
     assert np.max(np.abs(fp16 - fp32)) < 5e-3
     assert np.mean(fp16.argmax(axis=1) == fp32.argmax(axis=1)) > 0.998
 
 
 def test_tf32_requires_early_opt_in_and_runs_in_fresh_process(
-    tmp_path: Path, mx: MlxRuntime
+    tmp_path: Path, seeded_weights_file: Path, mx: MlxRuntime
 ) -> None:
     """Reject late tf32 after full-FP32 initialization; succeed in a fresh M5 process."""
-    reference = recording("network")
-    meta = cast(NetworkMetadata, reference.metadata)
-    weights = seeded_native_weights(meta["weights_seed"])
-    path = tmp_path / "network.safetensors"
-    mx.save_safetensors(
-        str(path), {key: mx.array(value) for key, value in weights.items()}
-    )
     with pytest.raises(InvalidInputError, match="precision='tf32'"):
-        load_network(path, precision="tf32")
+        load_network(seeded_weights_file, precision="tf32")
 
     if not nax_available(mx):
         return
     values = network_input()
-    fp32 = forward_patch(load_network(path, precision="source-fp32"), values)
+    fp32 = forward_patch(load_network(seeded_weights_file, precision="source-fp32"), values)
     out_path = tmp_path / "tf32.npy"
     in_path = tmp_path / "in.npy"
     np.save(in_path, values)
@@ -114,7 +105,7 @@ def test_tf32_requires_early_opt_in_and_runs_in_fresh_process(
         "import numpy as np\n"
         "from pathlib import Path\n"
         "from swin_unetr_mlx import forward_patch, load_network\n"
-        f"net = load_network(Path({str(path)!r}), precision='tf32')\n"
+        f"net = load_network(Path({str(seeded_weights_file)!r}), precision='tf32')\n"
         f"out = forward_patch(net, np.load({str(in_path)!r}))\n"
         f"np.save({str(out_path)!r}, out)\n"
     )

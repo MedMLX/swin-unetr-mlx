@@ -6,7 +6,6 @@ import numpy as np
 
 type Float32Array = np.ndarray[tuple[int, ...], np.dtype[np.float32]]
 type Float64Array = np.ndarray[tuple[int, ...], np.dtype[np.float64]]
-type Int64Array = np.ndarray[tuple[int, ...], np.dtype[np.int64]]
 
 type NumericScalar = (
     np.bool_
@@ -25,6 +24,3 @@ type NumericScalar = (
     | np.complex128
 )
 type NumericArray = np.ndarray[tuple[int, ...], np.dtype[NumericScalar]]
-
-type Int32Array = np.ndarray[tuple[int, ...], np.dtype[np.int32]]
-type UInt8Array = np.ndarray[tuple[int, ...], np.dtype[np.uint8]]
