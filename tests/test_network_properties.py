@@ -16,8 +16,9 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from hypothesis.extra import numpy as hnp
 from medmlx_core import nax_conv
+from numpy.typing import NDArray
 
-from swin_unetr_mlx._arrays import Float32Array, Int32Array
+from swin_unetr_mlx._arrays import Float32Array
 from swin_unetr_mlx._attention import window_attention
 from swin_unetr_mlx.network import Precision, SwinUNETR
 
@@ -57,7 +58,7 @@ def test_full_window_attention_matches_dense_fp32(
 
 def _reference_attention(
     weights: dict[str, Float32Array],
-    index_table: Int32Array,
+    index_table: NDArray[np.int32],
     x: Float32Array,
     heads: int,
     mask: Float32Array | None,

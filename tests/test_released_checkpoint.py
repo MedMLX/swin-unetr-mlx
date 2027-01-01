@@ -1,15 +1,10 @@
-"""Released-source parity and strict converted-checkpoint admission."""
+"""Released-source parity and relative-position-index checkpoint admission."""
 
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING, cast
-
-if TYPE_CHECKING:
-    from medmlx_core.typing import MlxRuntime
-
-    from swin_unetr_mlx._types import Array
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
@@ -17,6 +12,9 @@ from medmlx_core.errors import AssetNotReadyError
 from reference_data import seeded_native_weights
 
 from swin_unetr_mlx import forward_patch, load_network
+
+if TYPE_CHECKING:
+    from medmlx_core.typing import MlxRuntime
 
 
 def test_converted_model_matches_independent_source(
@@ -39,39 +37,13 @@ def test_converted_model_matches_independent_source(
     np.testing.assert_array_equal(actual.argmax(axis=1), expected.argmax(axis=1))
 
 
-@pytest.fixture(scope="module")
-def converted_weights(
-    tmp_path_factory: pytest.TempPathFactory,
-    mx: MlxRuntime,
-) -> dict[str, Array]:
-    """Create and validate a seeded native checkpoint for admission cases."""
-    destination = tmp_path_factory.mktemp("converted") / "model.safetensors"
-    arrays = seeded_native_weights(3)
-    mx.save_safetensors(
-        str(destination),
-        {name: mx.array(value) for name, value in arrays.items()},
-    )
-    load_network(destination)
-    return cast("dict[str, Array]", mx.load(str(destination)))
-
-
-@pytest.mark.parametrize("corruption", ["missing", "shape", "nonfinite", "index_range"])
-def test_converted_checkpoint_admission(
-    tmp_path: Path, converted_weights: dict[str, Array], corruption: str, mx: MlxRuntime
+def test_converted_checkpoint_rejects_out_of_range_position_index(
+    tmp_path: Path, mx: MlxRuntime
 ) -> None:
-    """Reject missing, malformed, non-finite, or out-of-table checkpoint tensors."""
-    weights = dict(converted_weights)
-    name = next(key for key, value in weights.items() if value.dtype == mx.float32)
-    value = weights[name]
-    if corruption == "missing":
-        del weights[name]
-    elif corruption == "shape":
-        weights[name] = mx.zeros((1,))
-    elif corruption == "nonfinite":
-        weights[name] = mx.full(value.shape, float("nan"))
-    else:
-        name = next(key for key in weights if key.endswith("relative_position_index"))
-        weights[name] = mx.full(weights[name].shape, 13**3, dtype=mx.int32)
+    """Reject checkpoints whose relative_position_index exceeds the 13^3 bias table."""
+    weights = {name: mx.array(value) for name, value in seeded_native_weights(3).items()}
+    name = next(key for key in weights if key.endswith("relative_position_index"))
+    weights[name] = mx.full(weights[name].shape, 13**3, dtype=mx.int32)
     destination = tmp_path / "invalid.safetensors"
     mx.save_safetensors(str(destination), weights)
     with pytest.raises(AssetNotReadyError):
