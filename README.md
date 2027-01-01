@@ -67,7 +67,7 @@ with load_model() as model:
 
 | Argument | Meaning |
 | --- | --- |
-| `image_path` | One 3D abdominal CT in NIfTI-1 or NIfTI-2, in Hounsfield units, with an invertible affine |
+| `image_path` | One 3D abdominal CT in NIfTI-1, in Hounsfield units, with an invertible affine |
 | `output_dir` | Directory for `mask.nii.gz`, created if needed |
 | `weights_path` | Optional folder containing `swinunetr.safetensors` |
 | `overwrite` | `False` by default; an existing mask is replaced only when `True` |

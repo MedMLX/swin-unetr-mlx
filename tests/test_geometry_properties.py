@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import replace
+from itertools import permutations, product
 from pathlib import Path
 from typing import cast
 
@@ -82,6 +83,27 @@ def test_oblique_axis_reorientation_preserves_voxel_locations(
     np.testing.assert_array_equal(
         medmlx.postprocess(logits, inverse), source_labels.astype(np.float32), strict=True
     )
+
+
+def test_labels_return_to_their_voxels_at_45_degrees_of_obliquity() -> None:
+    """Two voxel axes are equally close to R, so rounding picks the scan's axis codes."""
+    turn, tilt = np.deg2rad(45), np.deg2rad(20)
+    directions = np.array(
+        [[np.cos(turn), -np.sin(turn), 0], [np.sin(turn), np.cos(turn), 0], [0, 0, 1]]
+    ) @ np.array([[1, 0, 0], [0, np.cos(tilt), -np.sin(tilt)], [0, np.sin(tilt), np.cos(tilt)]])
+    channels = len(medmlx.LABELS)
+    source = np.random.default_rng(3).integers(0, channels, (3, 4, 5)).astype(np.float32)
+    for order in permutations(range(3)):
+        for signs in product((1.0, -1.0), repeat=3):
+            affine = np.eye(4)
+            affine[:3, :3] = directions[:, order] * signs
+            affine[:3, 3] = (-50.0, 30.0, -700.0)
+            oriented, ras = orient(source[None], affine, medmlx.CONFIG.axcodes)
+            classes = np.arange(channels)[:, None, None, None]
+            logits = np.where(classes == oriented, np.float32(4), np.float32(-4))
+            inverse: medmlx.Inverse = (affine, transforms.Resampling(ras, oriented.shape[1:]), ras)
+            labels = medmlx.postprocess(logits, inverse)
+            np.testing.assert_array_equal(labels, source, err_msg=f"{order} {signs}")
 
 
 @pytest.mark.parametrize("unit", ["mm", "meter", "micron"])

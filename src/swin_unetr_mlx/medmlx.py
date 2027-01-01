@@ -121,7 +121,7 @@ def run(
 ) -> RunResult:
     """Segment abdominal organs in one CT volume and write the label map.
 
-    ``image_path`` is expected to be a 3D CT NIfTI-1 or NIfTI-2 in Hounsfield units,
+    ``image_path`` is expected to be a 3D CT NIfTI-1 in Hounsfield units,
     admitted by ``medmlx_core.volumes.read_volume`` and readable by ITK. Omit
     ``weights_path`` to download and reuse ``MedMLX/swin-unetr-mlx``.
     An explicit model folder contains ``swinunetr.safetensors``.
@@ -419,12 +419,13 @@ def postprocess(
     argmax. Returns the label map on the source grid.
     """
     source_affine, resampling, affine = inverse
-    labels, restored = bundle_resample(
+    labels, _ = bundle_resample(
         logits, affine, resampling.src_affine, resampling.orig_size, arithmetic="paired",
         argmax=True, softmax=lambda values, _: transforms.softmax(values),
     )
-    # ``Orientation.inverse`` reorients to the axis codes of the recorded source affine.
-    labels, _ = orient(labels, restored, axis_codes(source_affine))
+    # Undo the recorded axis moves from an exact RAS grid. At 45 degrees of obliquity
+    # rounding could give the oriented affine other axis codes than the scan had.
+    labels, _ = orient(labels, np.eye(4), axis_codes(source_affine))
     return labels[0]
 
 
